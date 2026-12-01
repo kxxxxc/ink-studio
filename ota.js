@@ -1,12 +1,16 @@
-/* Ink Studio — direct Web Bluetooth OTA for the TLSR8359 tag.
+/* Ink Studio — OTA page logic, shared by the standalone studio and the prism-ble HTTP page.
  *
- * Commands on A001, answers on A002:
- *   0x20 <len u32> <crc u32> <seq u32>   A0 <rc> <erase_ms u16> <got u32>
+ * Direct Web Bluetooth (TLSR8359, old 0x20 receiver): commands on A001, answers on A002.
+ *   0x20 <len u32> <crc u32> <seq u32> [RPK1 len u32]   A0 <rc> <erase_ms u16> <got u32>
  *   0x21 <bytes>                          A1 <got u32> every 4 KiB
  *   0x22 <sha32> <sig64> [key id]         A2 <rc> <copy_ms u16>
- *   0x23                                  A3 + 26 bytes
  *   0x24                                  A4 <rc>
  *   0x2F                                  A6 <mask> <ms u16> <sha256("abc")[0..7]>
+ *
+ * Blob contract tags (gateway page, c3/ota-blob.js) never use 0x20/0x23: package checks come from
+ * CAPS (total_max / meta_max / flags bit3) and the install verdict comes from the §3.4 OBJECT_STATUS
+ * query (0x63) keyed by the original object ID. The package's own version byte picks the header
+ * layout (v1 116 B / v2 124 B) in ota-core.js, so there is no per-model branch here.
  */
 (function () {
   'use strict';
@@ -35,13 +39,15 @@
   let ota = null;
   /* 这台标签的槽容量。只有连上过才知道（blob 契约标签要问 /api/ble/blob/caps），所以：
    *   cap === null    还没连接过，不拦包（否则 180 KiB 的包会在连接前被误拒）
-   *   blobKnown===false  旧协议标签，131072 B
+   *   blobKnown===false  旧 0x20 协议标签，0x20 帧协议的正文上限就是 128 KiB（协议限制，不是设备容量）
    *   blobKnown===true   契约标签，cap = CAPS.total_max */
   const LEGACY_MAX = 0x20000;
   let cap = null;
   let capKey = '';
   let capBusy = false;
   let blobKnown = null;
+  // 最近一次上传的对象身份。0x23 的全局状态读取已移除，读状态一律按这个 ID 查 §3.4 的 0x63。
+  let lastObject = null;
 
   // 验签在哪里做由宿主决定：浏览器直连时用 WebCrypto（core.verifyPackage），prism-ble 的
   // http 页面没有 crypto.subtle，就换成窗口注入的 OTA_VERIFIER（转发给本板用 mbedtls 验）。
@@ -80,7 +86,8 @@
   }
 
   function capacityNow() {
-    return link && link.capacity != null ? link.capacity : cap;
+    const value = link && link.capacity != null ? link.capacity : cap;
+    return value == null ? null : Math.min(value, core.MAX_IMAGE);
   }
 
   // 契约标签（网关版）走 blob；直连站没有 INK_OTA_BLOB，恒走旧 0x20 路径。
@@ -116,9 +123,10 @@
     }
   }
 
+  /* 反降级/目标匹配由价签在首擦前判定（CAPS 声明 + 包内 product/type/layout），页面不再拿 0x23
+   * 的 seq_active 自己猜。null = 未知：不显示「可以升级」这种结论。 */
   function acceptable() {
-    if (!pkg || !ota) return null;
-    return pkg.seq >= ota.seqActive;
+    return null;
   }
 
   function sync() {
@@ -150,33 +158,38 @@
               : slotOverflow()
                 ? '镜像 ' + pkg.len.toLocaleString() + ' B 超过这台标签的槽容量 ' +
                   capacityNow().toLocaleString() + ' B。'
-                : acceptable() === false
-                  ? '这个包的 seq 比价签在跑的旧，价签会拒绝。'
-                  : '签名校验通过，可以下发。')
+                  : '签名校验通过，可以下发；目标/版本由价签按 CAPS 在首擦前复核。')
             : '固件包还没通过校验，不能下发。';
     $('otaSupport').hidden = !hint;
     $('otaSupport').textContent = hint;
   }
 
+  // 应用状态（§3.4）。和 ota-blob.js 同一张表；页面不允许把 STAGED/APPLYING 说成安装成功。
+  const APP_TEXT = {
+    0: '结果未知（UNKNOWN）', 1: '已暂存（STAGED）', 2: '安装中（APPLYING）',
+    3: '安装成功（ACTIVE）', 4: '失败（FAILED）', 5: '已回滚（ROLLED_BACK）',
+    6: '已被替换（SUPERSEDED）',
+  };
+
   function renderStatus() {
-    if (!ota) {
-      $('otaState').innerHTML = '<div><span>读取后显示</span><b>—</b></div>';
+    if (!ota || ota.appState === undefined) {
+      $('otaState').innerHTML = '<div><span>对象状态</span><b>还没有可查的对象 ID</b></div>' +
+        '<div><span>怎么查</span><b>上传一次固件包后按原 ID 查 0x63</b></div>';
       return;
     }
-    const pending = ota.pending === 255 ? '无' : '槽 ' + ota.pending + '（' + ota.tries + ' 次尝试）';
+    const cls = ota.appState === 3 ? 'good' : ota.appState === 4 ? 'bad' : 'warn';
     $('otaState').innerHTML =
-      '<div><span>在跑槽</span><b>seq ' + ota.seqActive + ' · 槽 ' + ota.slot + '</b></div>' +
-      '<div><span>待确认</span><b>' + pending + '</b></div>' +
-      '<div><span>回滚副本</span><b>' + (ota.rbValid ? '槽 ' + ota.rbSlot : '无') + '</b></div>' +
-      '<div><span>未完成传输</span><b>' + (ota.open ? ota.got + ' / ' + ota.len + ' B' : '无') + '</b></div>' +
-      '<div><span>最后一次 0x20</span><b>' +
-        (ota.len ? 'len ' + ota.len + ' · seq ' + ota.seq + ' · CRC ' + hex32(ota.crc) : '—') + '</b></div>';
+      '<div><span>对象</span><b>kind ' + ota.kind + ' · target ' + ota.target + '</b></div>' +
+      '<div><span>object ID</span><b class="mono">' + esc(ota.object_id || '') + '</b></div>' +
+      '<div><span>应用状态</span><b class="' + cls + '">' +
+        esc(APP_TEXT[ota.appState] || ('状态 ' + ota.appState)) + '</b></div>' +
+      '<div><span>标签 rc</span><b>' + esc(ota.rcName || 'OK') + '</b></div>';
   }
 
   function capacityLine() {
     const limit = capacityNow();
     if (limit == null) return '槽容量待连接后读取';
-    return '槽 ' + limit.toLocaleString() + ' B · ' + (blobKnown === false ? '仅旧协议' : '契约 v1');
+    return '槽 ' + limit.toLocaleString() + ' B · ' + (blobKnown === false ? '仅旧 0x20 协议' : 'blob 契约');
   }
 
   function renderPkg() {
@@ -189,34 +202,56 @@
       ? (v.crcOk ? '✓' : '✗') + ' CRC32 · ' + (v.shaOk ? '✓' : '✗') + ' SHA-256 · ' +
         (v.sigOk ? '✓' : '✗') + ' ECDSA'
       : '待校验';
-    const accept = acceptable();
     $('otaPkg').innerHTML =
       '<div><span>文件</span><b>' + esc(pkg.fileName || '') + ' · ' + pkg.total + ' B</b></div>' +
+      '<div><span>包头</span><b>v' + pkg.ver + ' · ' + pkg.header.length + ' B · META ' +
+        pkg.metaLen + ' B</b></div>' +
+      (pkg.product != null ? '<div><span>目标</span><b>' + esc(pkg.productName || '') +
+        ' · type ' + pkg.imageType + ' · layout ' + pkg.layout + '</b></div>' : '') +
       '<div><span>镜像</span><b>' + pkg.len + ' B · CRC32 ' + hex32(pkg.crc) + '</b></div>' +
+      (pkg.resourceVersion ? '<div><span>资源包</span><b>v' + pkg.resourceVersion +
+        ' · ' + pkg.resource.length + ' B</b></div>' : '') +
       '<div><span>序号</span><b>seq ' + pkg.seq + ' · key id ' + pkg.keyId + '</b></div>' +
       '<div><span>这台标签</span><b class="' + (slotOverflow() ? 'bad' : '') + '">' +
         capacityLine() + '</b></div>' +
       '<div><span>SHA-256</span><b class="mono">' + core.hex(pkg.sha) + '</b></div>' +
-      '<div><span>校验</span><b class="' + (v ? (v.ok ? 'good' : 'bad') : '') + '">' + checks + '</b></div>' +
-      (accept === null ? '' :
-        '<div><span>价签在跑</span><b class="' + (accept ? 'good' : 'bad') + '">seq ' + ota.seqActive +
-          (accept ? ' · 可以升级' : ' · 比包新，会拒绝') + '</b></div>');
+      '<div><span>校验</span><b class="' + (v ? (v.ok ? 'good' : 'bad') : '') + '">' + checks + '</b></div>';
+  }
+
+  // §3.4 的对象状态查询。网关页面走窗内注入的 INK_OTA_BLOB.status（HTTP /api/ble/object）；
+  // 直连站没有那条路由，就在同一条通知通道上发 18 B 的 0x63/00 帧。
+  async function objectState(kind, target, oidHex) {
+    if (window.INK_OTA_BLOB && typeof window.INK_OTA_BLOB.status === 'function') {
+      return await window.INK_OTA_BLOB.status(link?.conn || '', kind, target, oidHex);
+    }
+    const id = core.hexToBytes(oidHex);
+    if (id.length !== 12) throw new Error('object ID 必须是 24 个十六进制字符');
+    const rid = (Math.random() * 65536) | 0;
+    const request = [0x63, 0, rid & 255, (rid >>> 8) & 255, kind, target, ...id];
+    const p = await ble.command(request, (packet) => packet[0] === 0xe3 &&
+      packet[2] === (rid & 255) && packet[3] === ((rid >>> 8) & 255) && packet.length >= 20,
+    6000, '读取对象状态');
+    const appState = p[7];
+    return {
+      kind: p[5], target: p[6], object_id: core.hex(p.subarray(8, 20)),
+      appState, appText: APP_TEXT[appState] || ('状态 ' + appState),
+      rc: p[4], rcName: p[4] === 0 ? 'OK' : ('rc ' + p[4]),
+    };
   }
 
   async function readStatus() {
     if (!connected()) throw new Error('BLE 未连接');
-    const p = await ble.command([0x23], (packet) => packet[0] === 0xa3 && packet.length >= 27, 6000, '读取 OTA 状态');
-    ota = {
-      open: p[1], slot: p[2], pending: p[3], tries: p[4],
-      got: le32(p, 5), len: le32(p, 9), crc: le32(p, 13),
-      seq: le32(p, 17), seqActive: le32(p, 21), rbValid: p[25], rbSlot: p[26],
-    };
+    if (!lastObject) {
+      status('本版按对象 ID 查状态（0x63）。先上传一次固件包，页面会记住对象 ID。', 'warn');
+      log('没有可查的对象 ID：0x23 的全局状态读取已移除。');
+      return null;
+    }
+    const st = await objectState(lastObject.kind, lastObject.target, lastObject.oid);
+    ota = st;
     renderStatus();
-    renderPkg();
     sync();
-    log('OTA 状态：在跑 seq ' + ota.seqActive + ' / 槽 ' + ota.slot +
-      (ota.open ? '，未完成 ' + ota.got + '/' + ota.len + ' B' : '，没有未完成传输'));
-    return ota;
+    log('对象 ' + st.object_id + '：' + (st.appText || ('状态 ' + st.appState)));
+    return st;
   }
 
   async function selfTest() {
@@ -295,17 +330,22 @@
   }
 
   function stageText(name) {
-    if (name === '检查') return '检查：读取标签槽容量并打开 blob 会话…';
+    if (name === '检查') return '检查：读取 CAPS（total_max / meta_max / flags）并打开 blob 会话…';
     if (name === '传输') return '传输：准备发送镜像…';
-    if (name === '校验/安装') return '校验/安装：价签正在回读 Flash、验签并切槽…';
-    if (name === '等待重启') return '等待重启：价签安装约 5–15 秒后重新广播…';
+    if (name === '校验/暂存') return '校验/暂存：价签正在回读 Flash、验签并记录候选…';
+    if (name === '上传完成') return '已上传：数据与提交都已确认，接下来按 CAPS 决定是否 APPLY…';
+    if (name === '请求安装') return '安装中：已发 OBJECT_APPLY（0x63/01），等价签受理…';
+    if (name === '重连') return '重连：价签可能在重启，重新连接后按原 object ID 查状态…';
+    if (name === '已暂存') return '已暂存（STAGED）：候选已验签，尚未安装…';
+    if (name === '安装中') return '安装中（APPLYING）：价签正在切槽/试启动…';
+    if (name === '已回滚') return '已回滚（ROLLED_BACK）：价签回到了可运行的旧镜像。';
+    if (name === '结果未知') return '结果未知（UNKNOWN）：证据不足，稍后用原 ID 再查。';
     return name;
   }
 
   async function upload() {
     if (!pkg?.verified) throw new Error('固件包还没通过校验');
     if (!connected()) throw new Error('BLE 未连接');
-    if (acceptable() === false) throw new Error('这个包的 seq 比价签在跑的旧，价签会拒绝');
     const limit = capacityNow();
     if (limit != null && pkg.len > limit) {
       throw new Error('镜像 ' + pkg.len + ' B 超过这台标签的槽容量 ' + limit + ' B');
@@ -318,7 +358,7 @@
     uploading = true;
     ble.setBusy(true);
     $('otaProgress').hidden = false;
-    $('otaProgress').max = pkg.len;
+    $('otaProgress').max = pkg.body.length;
     $('otaProgress').value = 0;
     sync();
     try {
@@ -347,14 +387,30 @@
       },
       onLog: (line) => log(line),
     });
+    // 五态（+ 成功/失败）各自一句话，绝不合并：上传完 ≠ 已暂存 ≠ 安装中 ≠ 已回滚 ≠ 结果未知。
+    const VERDICT_UI = {
+      active: { kind: 'good', text: (r) => '安装成功：价签报告 ACTIVE（0x63，对象 ' + r.oid + '）' +
+        (pkg && pkg.resourceVersion ? '，资源包 v' + pkg.resourceVersion + ' 已加载' : '') },
+      staged: { kind: 'warn', text: (r) => '已暂存：' + r.detail },
+      applying: { kind: 'warn', text: (r) => '安装中：' + r.detail },
+      rolledback: { kind: 'warn', text: (r) => '已回滚：' + r.detail },
+      unknown: { kind: 'warn', text: (r) => '结果未知：' + r.detail },
+      uploaded: { kind: 'warn', text: (r) => '已上传，结果未确认：' + r.detail },
+      failed: { kind: 'bad', text: (r) => '失败：' + r.detail },
+    };
+    lastObject = { kind: 2, target: 0, oid: result.oid };
     if (result.ok) {
-      $('otaProgress').value = pkg.len;
-      status('已确认：价签在跑 seq ' + result.seqActive + ' · phase 0（镜像 ' +
-        pkg.len.toLocaleString() + ' B）。', 'good');
-      log('升级完成：seq_active ' + result.seqActive + '，phase 0。');
-    } else {
-      status((result.verdict === 'rollback' ? '已回滚：' : '待确认：') + result.detail, 'warn');
-      log((result.verdict === 'rollback' ? '已回滚：' : '待确认：') + result.detail);
+      $('otaProgress').value = pkg.body.length;
+    }
+    const ui = VERDICT_UI[result.verdict] || VERDICT_UI.unknown;
+    const line = ui.text(result);
+    status(line, ui.kind);
+    log(line);
+    // 结果也落进状态卡：之后点「读取状态」用同一个 ID 再查。
+    if (result.appState !== undefined) {
+      ota = { kind: 2, target: 0, object_id: result.oid, appState: result.appState,
+        appText: result.appText, rcName: result.rcName || 'OK' };
+      renderStatus();
     }
     return result;
   }
@@ -362,6 +418,18 @@
   async function uploadLegacy() {
     let off = 0;
     let notifyError = null;
+    const body = pkg.body;
+    if (pkg.resource.length || pkg.len > LEGACY_MAX) {
+      // 0x23 的全局状态读取已移除；这里只能尽力做一次 0x63 预检，读不到就交给价签在首擦前复核。
+      let state = null;
+      try { state = await readStatus(); } catch (e) { log('旧协议预检跳过：' + e.message); }
+      if (state) {
+        if (pkg.resource.length && state.appState === undefined)
+          throw new Error('价签需要先升级纯固件，再升级含 RPK1 的固件包');
+      } else {
+        log('没有对象 ID，跳过旧协议预检；价签会在首擦前复核目标与长度。');
+      }
+    }
     const stopNotify = ble.onNotify((packet) => {
       if (packet[0] === 0x8f) notifyError = new Error('价签在数据阶段报错：' + errorText(packet[1]));
       else if (packet[0] === 0xa1) {
@@ -375,30 +443,32 @@
       log('ATT MTU ' + mtu + '，开始 OTA：' + pkg.len + ' B，seq ' + pkg.seq);
 
       const begin = [0x20, ...u32le(pkg.len), ...u32le(pkg.crc), ...u32le(pkg.seq)];
+      if (pkg.resource.length) begin.push(...u32le(pkg.resource.length));
       const a0 = await ble.command(begin, (p) => p[0] === 0xa0 && p.length >= 8, 40000, 'OTA 开始');
       if (a0[1]) throw new Error('价签拒绝开始：' + errorText(a0[1]));
       const eraseMs = (a0[2] << 8) | a0[3];
       off = le32(a0, 4);
-      if (off > pkg.len) throw new Error('价签报告的续传位置超过镜像长度');
+      if (off > body.length || (pkg.resource.length && off))
+        throw new Error('价签报告的续传位置无效');
       $('otaProgress').value = off;
       log('0x20 已接受：擦除 ' + eraseMs + ' ms' + (off ? '，从 ' + off + ' B 续传' : '，从 0 开始'));
 
       const chunkSize = Math.min(243, mtu - 4);
       const startedAt = performance.now();
       let nextYield = 0;
-      while (off < pkg.len) {
+      while (off < body.length) {
         if (notifyError) throw notifyError;
-        const count = Math.min(chunkSize, pkg.len - off);
+        const count = Math.min(chunkSize, body.length - off);
         const packet = new Uint8Array(count + 1);
         packet[0] = 0x21;
-        packet.set(pkg.image.subarray(off, off + count), 1);
+        packet.set(body.subarray(off, off + count), 1);
         await ble.writeWithResponse(packet);
         off += count;
         $('otaProgress').value = off;
         if (off >= nextYield) {
           const elapsed = Math.max(0.001, (performance.now() - startedAt) / 1000);
-          status('正在写入 ' + off.toLocaleString() + ' / ' + pkg.len.toLocaleString() + ' B（' +
-            (100 * off / pkg.len).toFixed(1) + '%）· ' + (off / 1024 / elapsed).toFixed(1) + ' KB/s');
+          status('正在写入 ' + off.toLocaleString() + ' / ' + body.length.toLocaleString() + ' B（' +
+            (100 * off / body.length).toFixed(1) + '%）· ' + (off / 1024 / elapsed).toFixed(1) + ' KB/s');
           nextYield = off + Math.max(2048, chunkSize * 8);
           await new Promise((resolve) => setTimeout(resolve, 0));
         }
@@ -414,12 +484,13 @@
       finish[97] = pkg.keyId;
       const a2 = await ble.command(finish, (p) => p[0] === 0xa2 && p.length >= 4, 120000, 'OTA 验签');
       if (a2[1]) throw new Error('价签验签失败：' + errorText(a2[1]));
-      $('otaProgress').value = pkg.len;
+      $('otaProgress').value = body.length;
       log('0xA2 rc=0：价签已接受固件，正在切换槽并重启。');
       status('已通过价签验签，价签将在约 1 秒后重启。', 'good');
       await new Promise((resolve) => setTimeout(resolve, 1500));
       status('等待重启：约 10 秒后重新连接，再读取 OTA 状态确认 seq_active。', 'warn');
-      log('升级完成。重新连接后确认“在跑槽”的 seq 已变成 ' + pkg.seq + '。');
+      log('重新连接后确认“在跑槽”的 seq 已变成 ' + pkg.seq +
+        (pkg.resourceVersion ? '，资源包显示 v' + pkg.resourceVersion : '') + '。');
     } finally {
       stopNotify();
     }

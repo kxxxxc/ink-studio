@@ -8,7 +8,7 @@
   // that tab nor /api/card/cfg. Detect the shell statically (tabs.js loads after this file).
   const gatewayUI = !!document.getElementById('pageAdvanced') || document.body.classList.contains('studio-five');
   const CONFIG_HEAD = { 'X-Prism-Config': '1' };
-  const modeNames = ['', '月历', '日历 + 天气', '五天天气', '倒计时', '每日一言', '时间'];
+  const modeNames = ['', '月历', '日历 + 天气', '五天天气', '倒计时', '每日一言', '时间', '月相'];
   const settingsIds = ['cardMode', 'cardWeek', 'cardLat', 'cardLon', 'cardCity',
     'cardCdTitle', 'cardCdDate', 'cardCdBody', 'cardQuoteRows'];
   const settingsKey = 'ink-studio-cards';
@@ -116,8 +116,9 @@
     $('cardWeather').hidden = !weatherMode(mode);
     $('cardCountdown').hidden = mode !== 4;
     $('cardQuotes').hidden = mode !== 5;
-    $('cardTextHint').hidden = mode < 4 || mode === 6;
+    $('cardTextHint').hidden = mode !== 4 && mode !== 5;
     $('cardClockHint').hidden = mode !== 6;
+    $('cardMoonHint').hidden = mode !== 7;
     if (mode === 4) {
       const target = $('cardCdDate').valueAsNumber;
       const today = Date.parse(dateKey(new Date()));
@@ -501,8 +502,8 @@
       throw new Error('这些卡片需要 800 × 480 黑白红价签' +
         (link?.panel ? '，当前连上的是 ' + panelLabel(link.panel) : '') + '。');
     }
-    await ensureGatewayCfg();
     const mode = cardMode();
+    if (weatherMode(mode)) await ensureGatewayCfg();
     const week = mode <= 2 ? Number($('cardWeek').value) : 0;
     const countdown = mode === 4 ? countdownPacket() : null;
     const quotes = mode === 5 ? quoteBlob(quoteRows()) : null;
@@ -517,7 +518,10 @@
     const rows = now.getFullYear() === year ? holidays : null;
     const weather = forecastData ? weatherPacket(forecastData, dateKey(now)) : null;
     const initial = await readCard();
-    const mtu = await ble.queryMtu();
+    if (mode === 7 && !(initial.flags & 0x20)) {
+      throw new Error('这台价签的固件不支持月相，请先升级价签。');
+    }
+    const mtu = mode === 7 ? 23 : await ble.queryMtu();
     const payload = Math.min(243, mtu - 3);
     if (weather && weather.length > payload) {
       throw new Error(`此连接的 ATT MTU 为 ${mtu}，天气卡片需要至少 ${weather.length + 3}。请用支持较大 MTU 的设备连接。`);
@@ -528,9 +532,14 @@
      * round-trips (readCard, queryMtu), and whatever seconds that took would come straight back
      * as the tag running late by the same amount. */
     const at = new Date();
-    await setFrame([0x37, ...le16(at.getFullYear()), at.getMonth() + 1, at.getDate(),
-      at.getHours(), at.getMinutes(), at.getSeconds()],
-      0xb7, 2, '同步本机时间');
+    // The tag receives civil time. The moon table and daily rollover use UTC+8.
+    const offset = mode === 7 ? 480 : -at.getTimezoneOffset();
+    const civil = new Date(at.getTime() + offset * 60000);
+    const month = civil.getUTCMonth() + 1;
+    const day = civil.getUTCDate();
+    await setFrame([0x37, ...le16(civil.getUTCFullYear()), month, day,
+      civil.getUTCHours(), civil.getUTCMinutes(), civil.getUTCSeconds()],
+      0xb7, 2, mode === 7 ? '同步北京时间' : '同步本机时间');
     const notes = [];
     if (rows) await sendRest(year, rows, payload);
     else if (mode <= 2) notes.push('本次未同步调休表');
@@ -548,7 +557,7 @@
     const city = encoder.encode(shortCity(place?.city ?? ''));
     await setFrame([0x44, mode, week, 0, city.length, ...city], 0xc4, 2, '设置卡片版式');
     const saved = await readCard();
-    if (saved.mode !== mode || !saved.clock || saved.month !== now.getMonth() + 1 || saved.day !== now.getDate() ||
+    if (saved.mode !== mode || !saved.clock || saved.month !== month || saved.day !== day ||
         ((saved.flags >> 2) & 1) !== week || (weather && (saved.weather !== weather[1] || (saved.flags & 3) !== 3)) ||
         (countdown && !saved.countdown) || (quotes && saved.quotes !== quotes[4])) {
       throw new Error('价签读回的卡片状态与发送内容不一致');
