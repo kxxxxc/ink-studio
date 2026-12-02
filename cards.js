@@ -1,4 +1,4 @@
-/* Ink Studio — TLSR8359 on-device cards over the shared Web Bluetooth link. */
+/* Ink Studio — on-device cards over the shared BLE transport. */
 (function () {
   'use strict';
 
@@ -51,15 +51,22 @@
     node.className = 'ble-status' + (kind ? ' ' + kind : '');
   }
 
+  const is8250 = () => link?.panel?.blobImage === true;
+
   function supportsCards() {
     const panel = link?.panel;
-    return panel?.w === 800 && panel.h === 480 && panel.mode === 'bwr';
+    return is8250() || (panel?.w === 800 && panel.h === 480 && panel.mode === 'bwr');
   }
 
   /* 规格只有连着才读得到：没连过这台价签时 panel 为空，未知不等于不支持。原来这里要求
    * link.connected，而连接只在点按钮时才发生 —— “推送卡片”于是永远是灰的。现在把核对放
    * 到会话里（pushCard 开头），按钮只要求“选了价签”。缓存到的规格不符才提前禁用。 */
-  const wrongPanel = () => !!link?.panel && !supportsCards();
+  function wrongPanel() {
+    const panel = link?.panel;
+    // Older gateway pages cached the geometry without the Blob capability.
+    const oldCache = gatewayUI && !link?.connected && panel?.w === 400 && panel.h === 300 && panel.mode === 'bwr';
+    return !!panel && !oldCache && !supportsCards();
+  }
   function panelLabel(spec) {
     const name = window.INK_PANELS?.modes?.[spec.mode]?.label || spec.mode;
     return spec.w + ' × ' + spec.h + ' ' + name;
@@ -70,10 +77,13 @@
     const blocked = link.busy || loading;
     const hasDevice = !!link.hasDevice;
     const wrong = wrongPanel();
+    const calendar8250 = is8250();
+    const unsupportedMode = calendar8250 && cardMode() !== 1;
     const label = link.name || '';
     $('cardFields').disabled = blocked;
     $('cardRead').disabled = blocked || !hasDevice;
-    $('cardPush').disabled = blocked || !hasDevice || !link.canConnect || wrong || !!link.transferPlane;
+    $('cardPush').disabled = blocked || !hasDevice || !link.canConnect || wrong || unsupportedMode || !!link.transferPlane;
+    $('cardCalendar').hidden = cardMode() > 2 || calendar8250;
     $('cardQuoteNext').hidden = cardMode() !== 5;
     $('cardQuoteNext').disabled = $('cardPush').disabled;
     $('cardLink').textContent = !hasDevice ? '未连接' : label + (link.connected ? ' · 传输中' : ' · 未连接');
@@ -81,8 +91,10 @@
     let hint = '选价签后点按钮即临时连接，结束自动断开。';
     if (!link.canConnect) hint = '蓝牙直连需要 HTTPS 和支持 Web Bluetooth 的 Chrome 或 Edge。';
     else if (!hasDevice) hint = '请先在右上角选择价签；空闲时不会连接。';
-    else if (wrong) hint = '这些卡片需要支持本机渲染的 800 × 480 黑白红价签，当前价签是 ' + panelLabel(link.panel) + '。';
+    else if (wrong) hint = '当前价签不支持此页的本机卡片：' + panelLabel(link.panel) + '。';
     else if (link.transferPlane) hint = '价签正在接收图片，请先完成或中止传图。';
+    else if (unsupportedMode) hint = '这台 8250 在此页支持月历，请选择「月历」。';
+    else if (calendar8250) hint = '同步本机日期后显示当月，周日为每周起始。';
     $('cardLinkHint').textContent = hint;
   }
 
@@ -112,7 +124,6 @@
 
   function updateForm() {
     const mode = cardMode();
-    $('cardCalendar').hidden = mode > 2;
     $('cardWeather').hidden = !weatherMode(mode);
     $('cardCountdown').hidden = mode !== 4;
     $('cardQuotes').hidden = mode !== 5;
@@ -447,6 +458,52 @@
       preMs: (p[14] << 8) | p[15], totalMs: (p[16] << 8) | p[17] };
   }
 
+  async function request8250(frame, minimum, label) {
+    const reply = await ble.command(frame, (p) => p[0] === (frame[0] | 0x80), 5000, label);
+    if (reply[1] === 5) throw new Error('价签屏幕正在忙，请稍后再试。');
+    if (reply[1] !== 0 || reply.length < minimum) throw new Error(label + '失败，价签回执异常。');
+    return reply;
+  }
+
+  async function read8250Panel() {
+    const p = await request8250([0x0e], 43, '读取屏幕状态');
+    return { done: p[8] | (p[9] << 8), faults: p[10] | (p[11] << 8),
+      busy: p[21], result: p[22], reason: p[23], idLength: p[30] };
+  }
+
+  async function push8250Calendar() {
+    const card = await request8250([0x33], 23, '读取月历状态');
+    if (!(card[31] & 1) && !card[20]) throw new Error('价签未加载月历字库，无法显示月历。');
+    const before = await read8250Panel();
+    if (before.busy) throw new Error('价签屏幕正在忙，请稍后再试。');
+
+    const now = new Date();
+    const date = [...le16(now.getFullYear()), now.getMonth() + 1, now.getDate(),
+      now.getHours(), now.getMinutes(), now.getSeconds()];
+    const clock = await request8250([0x30, ...date], 9, '同步本机时间');
+    if (!date.every((value, index) => clock[index + 2] === value)) throw new Error('价签读回的时间与发送值不一致。');
+    const shown = await request8250([0x32, 2], 3, '显示月历');
+    if (shown[2] !== 2) throw new Error('价签未确认月历版式。');
+
+    status('已同步本机时间，正在刷新月历…');
+    const deadline = Date.now() + 125000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      let panel;
+      try { panel = await read8250Panel(); }
+      catch (error) { throw new Error('月历刷新结果未确认：' + error.message, { cause: error }); }
+      if (panel.done !== ((before.done + 1) & 0xffff) || panel.busy || panel.idLength) continue;
+      if (panel.result === 3 || panel.faults !== before.faults) {
+        throw new Error('月历刷新失败（屏幕错误 ' + panel.reason + '）。');
+      }
+      if (panel.result === 2) {
+        status('月历已刷新。', 'good');
+        return;
+      }
+    }
+    status('月历刷新结果未确认，请查看价签。', 'warn');
+  }
+
   async function sendRest(year, rows, payload) {
     // Since tag 0.6.3 the 0x40 answer is C0 <ok> <have>: have=1 means the tag already holds
     // exactly this table (matched by CRC), so rows and the 0x42 commit can be skipped.
@@ -497,12 +554,16 @@
   }
 
   async function pushCard() {
-    // 会话已经连上并读过 0x17，panel 是刚测出来的真规格；不合就在这里拦，别白拉天气。
+    const mode = cardMode();
+    if (is8250()) {
+      if (mode !== 1) throw new Error('这台 8250 在此页支持月历，请选择「月历」。');
+      return push8250Calendar();
+    }
+    // 会话已经读到当前价签的规格，先核对再取天气。
     if (!supportsCards()) {
       throw new Error('这些卡片需要 800 × 480 黑白红价签' +
         (link?.panel ? '，当前连上的是 ' + panelLabel(link.panel) : '') + '。');
     }
-    const mode = cardMode();
     if (weatherMode(mode)) await ensureGatewayCfg();
     const week = mode <= 2 ? Number($('cardWeek').value) : 0;
     const countdown = mode === 4 ? countdownPacket() : null;
@@ -566,6 +627,13 @@
   }
 
   async function showCardStatus() {
+    if (is8250()) {
+      const p = await request8250([0x33], 23, '读取月历状态');
+      status(`价签时间 ${(p[2] | (p[3] << 8))}-${pad(p[4])}-${pad(p[5])} ${pad(p[6])}:${pad(p[7])}:${pad(p[8])}` +
+        ` · 月历字库${p[31] & 1 ? '内置' : p[20] ? '已加载' : '未加载'}` +
+        (p[19] ? ' · 屏幕刷新中' : ''), 'good');
+      return;
+    }
     const info = await readCard();
     status(`${modeNames[info.mode] || '未知版式'} · ${info.clock ? `${pad(info.month)}-${pad(info.day)}` : '时间未同步'}` +
       ` · 天气 ${info.weather} 天 · 调休 ${info.rest} 条 · 倒计时${info.countdown ? '已设置' : '未设置'}` +
@@ -575,6 +643,7 @@
   }
 
   async function nextQuote() {
+    if (is8250()) throw new Error('这台 8250 在此页支持月历，请选择「月历」。');
     const current = await readCard();
     if (current.mode !== 5) throw new Error('价签当前未显示每日一言，请先推送该卡片');
     if (current.quotes < 2) throw new Error('价签至少要缓存两条一言才能切换');
