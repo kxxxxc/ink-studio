@@ -226,8 +226,190 @@
     };
   }
 
+  // ---------------------------------------------------------------- unified object transport
+  //
+  // The 2026-12-04 firmware speaks one bulk transport on 0xA001, answered on 0xA002 (attribute or
+  // notification, depending on the tag):
+  //
+  //   0x20 <kind:1> <len:4> <crc:4> <seq:4> <meta_len:1> <meta...>  -> A0 <status:1> <resume:4>
+  //   0x21 <off:4> <bytes>                                         -> A1 <status:1> <received:4>
+  //   0x22 <sha:32> <sig:64> [key id]                              -> A2 <status:1> <len:4> <verified:1>
+  //   0x23                                                         -> A3 <status:1> <state:1> <received:4> ...
+  //   0x24                                                         -> A4 <status:1>
+  //   0x2E                                                         -> AE <status:1> ?? <features:1>
+  //
+  // kind 0 is the firmware slot (the only kind a package push uses). DATA is *offset addressed*: the tag
+  // answers with the number of bytes it has, and anything below that is a resend, not a second object.
+  //
+  // Both older senders are dead on these images: the 13-byte BEGIN this page used before (0x20 <len><crc>
+  // <seq>) is rejected because the frame must carry a kind and a meta length, and the Blob v1 service is
+  // gone from the tag entirely. That is why this module grew a sender.
+  const OBJ = {
+    BEGIN: 0x20, DATA: 0x21, END: 0x22, STATUS: 0x23, ABORT: 0x24, HELLO: 0x2e,
+    KIND_SLOT: 0,
+  };
+  // Wire statuses (shared by both tags; 15 is the 8250 R's anti-downgrade answer).
+  const OBJ_STATUS = {
+    0: 'OK',
+    3: '参数不合理',
+    5: '忙（上一个对象还没结束）',
+    6: 'Flash 出错',
+    7: '状态不允许',
+    8: '顺序不对',
+    9: '对象太大',
+    11: '长度不符',
+    13: 'CRC 不符',
+    15: '降级被拒（seq 不比价签新）',
+    16: '稍后再试',
+  };
+  const OBJ_STATE = { 0: '空闲', 1: '接收中', 3: '已完成', 4: '失败' };
+  // One 0x23 per this many bytes. The tag's own `received` is the only fact that survives a link drop:
+  // an 0xA1 per frame is advisory (flash lags the ATT acknowledgement), so the resync is done on the
+  // status frame instead of trusting the write acknowledgements.
+  const OBJ_SYNC_BYTES = 8192;
+  const OBJ_MIN_MTU = 101;        // 0x22 carries 97 bytes of payload
+
+  function putU32(out, at, value) {
+    out[at] = value & 255;
+    out[at + 1] = (value >>> 8) & 255;
+    out[at + 2] = (value >>> 16) & 255;
+    out[at + 3] = (value >>> 24) & 255;
+  }
+
+  function objBegin(kind, len, crc, seq) {
+    const frame = new Uint8Array(15);
+    frame[0] = OBJ.BEGIN;
+    frame[1] = kind & 255;
+    putU32(frame, 2, len >>> 0);
+    putU32(frame, 6, crc >>> 0);
+    putU32(frame, 10, seq >>> 0);
+    frame[14] = 0;                // meta_len: a firmware package carries no meta
+    return frame;
+  }
+
+  function objData(off, body, from, count) {
+    const frame = new Uint8Array(5 + count);
+    frame[0] = OBJ.DATA;
+    putU32(frame, 1, off >>> 0);
+    frame.set(body.subarray(from, from + count), 5);
+    return frame;
+  }
+
+  /* The two tags disagree by one byte: 8359's firmware sink takes <op><sha:32><sig:64><keyid> (98 B,
+   * src/objpush.c:46) while the 8250's R takes exactly 97 B and no key id (rcmd.c:143: `if (n != 97)`).
+   * With no key id the receiver uses its own default key, which is what R has always done. The caller
+   * picks the shape from the tag's HELLO (a 6-byte answer is the 8359 family, `AE 01` is R). */
+  function objEnd(sha, sig, keyId, withKeyId = true) {
+    const frame = new Uint8Array(withKeyId ? 98 : 97);
+    frame[0] = OBJ.END;
+    frame.set(sha, 1);
+    frame.set(sig, 33);
+    if (withKeyId) frame[97] = keyId & 255;
+    return frame;
+  }
+
+  function objStatus() {
+    return new Uint8Array([OBJ.STATUS]);
+  }
+
+  function objAbort() {
+    return new Uint8Array([OBJ.ABORT]);
+  }
+
+  /* Push a firmware package over the unified object transport.
+   *
+   * `ble` is the page's transport (Web Bluetooth or the gateway's HTTP relay); it has to provide
+   * queryMtu(), command(frame, matcher, timeoutMs, what) and writeWithResponse(frame) - the same three the
+   * legacy sender already used, so both hosts work unchanged.
+   *
+   * Returns { ok, resumeFrom, verified, frames }. Throws with a readable message for every refusal; a
+   * refusal means the tag did not start (or aborted) a session, so nothing was installed.
+   */
+  async function objPush(ble, pkg, hooks = {}) {
+    const log = hooks.log || function () {};
+    const stage = hooks.stage || function () {};
+    const progress = hooks.progress || function () {};
+    const body = pkg.body;
+    const mtu = await ble.queryMtu();
+    if (mtu < OBJ_MIN_MTU) {
+      throw new Error('当前 ATT MTU 为 ' + mtu + '，0x22 的 97 B 帧需要至少 ' + OBJ_MIN_MTU +
+        '，请换设备或靠近价签');
+    }
+    const chunk = Math.max(16, Math.min(220, mtu - 5));
+
+    stage('检查');
+    const a0 = await ble.command(objBegin(OBJ.KIND_SLOT, pkg.len, pkg.crc, pkg.seq),
+      (p) => p[0] === 0xa0 && p.length === 6, 60000, '对象会话开始（0x20）');
+    if (a0[1] !== 0) {
+      const why = OBJ_STATUS[a0[1]] || ('状态 0x' + a0[1].toString(16));
+      if (a0[1] === 3) {
+        throw new Error('这个镜像不收 kind 0 固件（' + why + '）：8250 的固件要走 R，8359 要确认构建里带 ' +
+          'TAG_OTA_SLOT；平面/字库不走这条通道。');
+      }
+      throw new Error('价签拒绝开始：' + why);
+    }
+    let off = a0[2] | (a0[3] << 8) | (a0[4] << 16) | (a0[5] << 24);
+    off = off >>> 0;
+    if (off > body.length) throw new Error('价签报告的续传点 ' + off + ' 超过镜像长度 ' + body.length);
+    const resumeFrom = off;
+    if (off) log('0x20 已接受：从 ' + off.toLocaleString() + ' B 续传（断链前的检查点）');
+    else log('0x20 已接受：从 0 开始，' + body.length.toLocaleString() + ' B');
+    progress(off, body.length);
+
+    let nextSync = off + OBJ_SYNC_BYTES;
+    try {
+      while (off < body.length) {
+        const count = Math.min(chunk, body.length - off);
+        await ble.writeWithResponse(objData(off, body, off, count));
+        off += count;
+        progress(off, body.length);
+        if (off >= nextSync && off < body.length) {
+          nextSync = off + OBJ_SYNC_BYTES;
+          let st = null;
+          try {
+            st = await ble.command(objStatus(), (p) => p[0] === 0xa3 && p.length >= 11, 8000,
+              '读取接收进度（0x23）');
+          } catch (e) {
+            log('进度查询失败，继续发送：' + ((e && e.message) || e));
+          }
+          if (st) {
+            const state = st[2];
+            const received = (st[3] | (st[4] << 8) | (st[5] << 16) | (st[6] << 24)) >>> 0;
+            if (st[1] !== 0 || state !== 1) {
+              throw new Error('价签已停止接收（' + (OBJ_STATE[state] || ('state ' + state)) + '，last 0x' +
+                (st[9] | 0).toString(16) + '）');
+            }
+            if (received < off) {
+              log('价签只确认到 ' + received.toLocaleString() + ' B，从那里重发（少 ' +
+                (off - received).toLocaleString() + ' B）');
+              off = received;
+            }
+          }
+        }
+      }
+
+      stage('校验/暂存');
+      const a2 = await ble.command(objEnd(pkg.sha, pkg.sig, pkg.keyId, hooks.endWithKeyId !== false),
+        (p) => p[0] === 0xa2 && p.length >= 2, 180000, '固件校验（0x22）');
+      if (a2[1] !== 0) {
+        throw new Error('价签验签/安装失败：' + (OBJ_STATUS[a2[1]] || ('状态 0x' + a2[1].toString(16))));
+      }
+      progress(body.length, body.length);
+      return { ok: true, resumeFrom, verified: a2.length >= 7 ? a2[6] : 1 };
+    } catch (error) {
+      try {
+        await ble.command(objAbort(), (p) => p[0] === 0xa4 && p.length >= 2, 4000, '放弃对象会话（0x24）');
+        log('已发送 0x24 放弃本次会话');
+      } catch (ignored) {
+        log('放弃会话的 0x24 没有应答；价签会在超时/断链时自己收尾');
+      }
+      throw error;
+    }
+  }
+
   return {
     HEADER, MANIFEST, META_LEN, VERSIONS, PRODUCTS, MIN_IMAGE, MAX_IMAGE,
     KEYS, describeVersion, parsePackage, verifyPackage, crc32, hex, hexToBytes, bytesEqual,
+    OBJ, OBJ_STATUS, OBJ_STATE, objBegin, objData, objEnd, objStatus, objAbort, objPush,
   };
 });

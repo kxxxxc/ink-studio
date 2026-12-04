@@ -37,15 +37,15 @@
   let uploading = false;
   let verifying = false;
   let ota = null;
-  /* 这台标签的槽容量。只有连上过才知道（blob 契约标签要问 /api/ble/blob/caps），所以：
-   *   cap === null    还没连接过，不拦包（否则 180 KiB 的包会在连接前被误拒）
-   *   blobKnown===false  旧 0x20 协议标签，0x20 帧协议的正文上限就是 128 KiB（协议限制，不是设备容量）
-   *   blobKnown===true   契约标签，cap = CAPS.total_max */
   const LEGACY_MAX = 0x20000;
-  let cap = null;
-  let capKey = '';
-  let capBusy = false;
-  let blobKnown = null;
+  /* 这台标签说哪套传输。null = 还没问过（每次下发/读状态前问一次 0x2E）：
+   *   'obj'     统一对象协议（0x20 kind/len/crc/seq + 0x21 带偏移 + 0x22 sha/sig）—— 2026-12-04 之后
+   *             四个镜像都是这一套，HELLO 答 6 B；8250 的 R 答 2 B 的 AE 01，也是这一套
+   *   'legacy'  更老的 13 B 0x20 帧标签（直连站一直只支持这一套） */
+  let protocol = null;
+  // 0x22 的两种长度：8359 要 98 B（带 key id），8250 的 R 只收 97 B（rcmd.c 的 n != 97）。由 HELLO 决定：
+  // 6 B 的完整 HELLO 是 8359 家族，2 B 的 AE 01 是 R。
+  let objEndWithKeyId = true;
   // 最近一次上传的对象身份。0x23 的全局状态读取已移除，读状态一律按这个 ID 查 §3.4 的 0x63。
   let lastObject = null;
 
@@ -86,17 +86,35 @@
   }
 
   function capacityNow() {
-    const value = link && link.capacity != null ? link.capacity : cap;
-    return value == null ? null : Math.min(value, core.MAX_IMAGE);
+    // 选中固件包时还没连过价签，protocol 是 null —— 那是"不知道"，不是"只支持旧协议"。
+    // 2.1.6 删掉 blob 之后这里把 null 也当 legacy，于是 180 KiB 的镜像（8359 业务 164,840 B）
+    // 在选包那一刻就被判"超过 131,072 B"而拒绝，而上传前才做的 0x2E 探测永远没机会跑。
+    if (protocol === 'legacy') return LEGACY_MAX;   // the 13-byte protocol's own ceiling
+    return null;                                     // obj 或未知：由价签在 0x20 处判（A0 09 = 太大）
   }
 
-  // 契约标签（网关版）走 blob；直连站没有 INK_OTA_BLOB，恒走旧 0x20 路径。
-  function blobPath() {
-    return !!(window.INK_OTA_BLOB && blobKnown === true);
+
+  function objPath() {
+    return protocol === 'obj';
+  }
+
+  /* 问一次标签说的是哪套线格式。0x2E 是两台新固件共同的探测（绝不用 0x01：它在 8250 是版本查询、
+   * 在 8359 是回显）。答 AE 就是统一对象协议——6 B 是完整 HELLO，2 B 的 AE 01 是 8250 的 R（它没有
+   * kind 1/2/3，但 kind 0 一样用 0x20/0x21/0x22）。不答就按旧标签处理：有 blob 服务走 blob，否则 13 B 帧。 */
+  async function probeProtocol() {
+    if (protocol) return protocol;
+    try {
+      const hello = await ble.command([0x2e], (packet) => packet[0] === 0xae && packet.length >= 2, 4000, 'HELLO');
+      protocol = 'obj';
+      objEndWithKeyId = hello.length >= 6;
+    } catch (e) {
+      protocol = 'legacy';    // no HELLO: an image that only knows the 13-byte BEGIN
+    }
+    return protocol;
   }
 
   function legacyOverflow() {
-    return !!pkg && blobKnown === false && pkg.len > LEGACY_MAX;
+    return !!pkg && protocol === 'legacy' && pkg.len > LEGACY_MAX;
   }
 
   function slotOverflow() {
@@ -104,24 +122,6 @@
     return !!pkg && limit != null && pkg.len > limit;
   }
 
-  /* 槽容量是异步问标签的：连接后的第一次 state 里只有 blob.present，caps 还没查。
-   * 这里补一次，成功后重画包信息和按钮状态；失败保持 null（下次再试），不当成 128 KiB。 */
-  async function refreshCapacity() {
-    if (cap != null || capBusy) return;
-    if (!link?.connected || link.blobPresent !== true) return;
-    if (typeof ble.capacity !== 'function') return;
-    const key = link.tagKey || '';
-    capBusy = true;
-    try {
-      const value = await ble.capacity();
-      // 查询期间用户可能换了价签：只把答案记给发起查询的那一枚。
-      if (value != null && (link?.tagKey || '') === key) cap = value;
-    } finally {
-      capBusy = false;
-      renderPkg();
-      sync();
-    }
-  }
 
   /* 反降级/目标匹配由价签在首擦前判定（CAPS 声明 + 包内 product/type/layout），页面不再拿 0x23
    * 的 seq_active 自己猜。null = 未知：不显示「可以升级」这种结论。 */
@@ -187,9 +187,10 @@
   }
 
   function capacityLine() {
+    if (protocol === 'obj') return '统一对象协议 · 槽上限由价签在首擦前判';
     const limit = capacityNow();
     if (limit == null) return '槽容量待连接后读取';
-    return '槽 ' + limit.toLocaleString() + ' B · ' + (blobKnown === false ? '仅旧 0x20 协议' : 'blob 契约');
+    return '槽 ' + limit.toLocaleString() + ' B · 13 字节 0x20 帧';
   }
 
   function renderPkg() {
@@ -218,12 +219,9 @@
       '<div><span>校验</span><b class="' + (v ? (v.ok ? 'good' : 'bad') : '') + '">' + checks + '</b></div>';
   }
 
-  // §3.4 的对象状态查询。网关页面走窗内注入的 INK_OTA_BLOB.status（HTTP /api/ble/object）；
-  // 直连站没有那条路由，就在同一条通知通道上发 18 B 的 0x63/00 帧。
+  // §3.4 的对象状态查询：0x63 帧走同一条通知通道，网关页和直连站是同一条路径。
+  // 直连站和网关页是同一条路径：在通知通道上发 18 B 的 0x63/00 帧。
   async function objectState(kind, target, oidHex) {
-    if (window.INK_OTA_BLOB && typeof window.INK_OTA_BLOB.status === 'function') {
-      return await window.INK_OTA_BLOB.status(link?.conn || '', kind, target, oidHex);
-    }
     const id = core.hexToBytes(oidHex);
     if (id.length !== 12) throw new Error('object ID 必须是 24 个十六进制字符');
     const rid = (Math.random() * 65536) | 0;
@@ -362,7 +360,10 @@
     $('otaProgress').value = 0;
     sync();
     try {
-      if (blobPath()) return await uploadBlob();
+      const proto = await probeProtocol();
+      log('传输：' + (proto === 'obj' ? '统一对象协议（kind 0）'
+        : proto === 'blob' ? 'Blob v1 契约' : '旧 0x20 帧') + '，' + pkg.len + ' B，seq ' + pkg.seq);
+      if (proto === 'obj') return await uploadObject();
       return await uploadLegacy();
     } finally {
       uploading = false;
@@ -372,46 +373,32 @@
   }
 
   // 180 KiB 契约标签：网关中转 blob v1，页面只发 HTTP。步骤和判据都在 c3/ota-blob.js。
-  async function uploadBlob() {
-    const conn = link?.conn || '';
-    if (!conn) throw new Error('网关没有返回连接令牌，先把本板固件升级到带 /api/ble/blob/* 的版本');
-    log('开始 blob OTA：' + pkg.len + ' B，seq ' + pkg.seq + '，网关连接 ' + conn);
-    const result = await window.INK_OTA_BLOB.run(conn, pkg, {
-      onStage: (name) => status(stageText(name)),
-      onProgress: (sent, total) => {
-        $('otaProgress').value = sent;
-        if (total) {
-          status('传输：' + sent.toLocaleString() + ' / ' + total.toLocaleString() + ' B（' +
-            (100 * sent / total).toFixed(1) + '%）');
-        }
+
+  // 统一对象协议（2026-12-04 之后的四个镜像）：0x20 kind 0 / 0x21 带偏移 / 0x22 sha+sig。
+  // 帧和循环都在 ota-core.js（无 DOM，Node 可测），这里只把进度和结论翻译成页面语言。
+  async function uploadObject() {
+    const startedAt = performance.now();
+    const result = await core.objPush(ble, pkg, {
+      endWithKeyId: objEndWithKeyId,
+      log: (line) => log(line),
+      stage: (name) => {
+        status(name === '检查' ? '检查：建立对象会话（0x20 kind 0）…'
+          : name === '校验/暂存' ? '校验/暂存：价签正在回读 Flash、验签（约 10–20 秒）…'
+            : name + '…', name === '校验/暂存' ? 'warn' : '');
       },
-      onLog: (line) => log(line),
+      progress: (sent, total) => {
+        $('otaProgress').value = sent;
+        const elapsed = Math.max(0.001, (performance.now() - startedAt) / 1000);
+        status('正在写入 ' + sent.toLocaleString() + ' / ' + total.toLocaleString() + ' B（' +
+          (100 * sent / total).toFixed(1) + '%）· ' + (sent / 1024 / elapsed).toFixed(1) + ' KB/s');
+      },
     });
-    // 五态（+ 成功/失败）各自一句话，绝不合并：上传完 ≠ 已暂存 ≠ 安装中 ≠ 已回滚 ≠ 结果未知。
-    const VERDICT_UI = {
-      active: { kind: 'good', text: (r) => '安装成功：价签报告 ACTIVE（0x63，对象 ' + r.oid + '）' +
-        (pkg && pkg.resourceVersion ? '，资源包 v' + pkg.resourceVersion + ' 已加载' : '') },
-      staged: { kind: 'warn', text: (r) => '已暂存：' + r.detail },
-      applying: { kind: 'warn', text: (r) => '安装中：' + r.detail },
-      rolledback: { kind: 'warn', text: (r) => '已回滚：' + r.detail },
-      unknown: { kind: 'warn', text: (r) => '结果未知：' + r.detail },
-      uploaded: { kind: 'warn', text: (r) => '已上传，结果未确认：' + r.detail },
-      failed: { kind: 'bad', text: (r) => '失败：' + r.detail },
-    };
-    lastObject = { kind: 2, target: 0, oid: result.oid };
-    if (result.ok) {
-      $('otaProgress').value = pkg.body.length;
-    }
-    const ui = VERDICT_UI[result.verdict] || VERDICT_UI.unknown;
-    const line = ui.text(result);
-    status(line, ui.kind);
+    $('otaProgress').value = pkg.body.length;
+    const line = '已安装：价签接受并校验通过（' + (result.verified ? 'verified=1' : 'verified 未回报') +
+      '），正在切槽并重启；约 10 秒后重连，HELLO 的 feature 字节会变。';
+    status(line, 'good');
     log(line);
-    // 结果也落进状态卡：之后点「读取状态」用同一个 ID 再查。
-    if (result.appState !== undefined) {
-      ota = { kind: 2, target: 0, object_id: result.oid, appState: result.appState,
-        appText: result.appText, rcName: result.rcName || 'OK' };
-      renderStatus();
-    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
     return result;
   }
 
@@ -527,21 +514,15 @@
     if (file) void loadFile(file);
   });
 
+  let protoKey = null;   // the tag the protocol probe belongs to
   let lastTagKey = '';
   ble.subscribe((state) => {
     link = state;
     // 槽容量属于某一枚标签：换了标签就清掉，不能把上一台的 180 KiB 当成这一台的。
-    if ((state.tagKey || '') !== capKey) {
-      capKey = state.tagKey || '';
-      cap = null;
-      blobKnown = null;
-    }
-    if (state.blobPresent === false) {
-      blobKnown = false;
-      cap = LEGACY_MAX;
-    } else if (state.blobPresent === true) {
-      blobKnown = true;
-      if (state.capacity != null) cap = state.capacity;
+    // One wire format per link: a different tag means the 0x2E probe runs again.
+    if ((state.tagKey || '') !== protoKey) {
+      protoKey = state.tagKey || '';
+      protocol = null;
     }
     // Sessions disconnect after every operation. Invalidate cached tag status only when the
     // selected tag actually changed, not on the normal post-transfer disconnect.
@@ -554,11 +535,9 @@
     }
     renderPkg();
     sync();
-    void refreshCapacity();
   });
   window.addEventListener('ink:tab', (event) => {
     if (event.detail?.tab === 'ota') {
-      void refreshCapacity();
       renderPkg();
       sync();
     }
