@@ -79,6 +79,10 @@
   let generating = false;
   let uploading = false;
   let previewToken = 0;
+  /* 设备自报的字库槽（CAPS `fonts[]`）。null = 还不知道（老镜像没有 CAPS）。声明在这里而不是
+   * 用法旁边：bind() → updateControls() 在文件末尾的 `let` 之前就跑到了，TDZ 会直接抛错。 */
+  let fontSlots = null;
+  let fontAddr = '';
 
   /* --------------------------------------------------------------- 小工具 --- */
   function status(node, message, kind) {
@@ -633,6 +637,44 @@
     return (bytes[at] << 8) | bytes[at + 1];
   }
 
+  /* 对象协议的资产槽（kind 3）：0x2E 的 feature 字节 bit2 = 0x04 表示这个镜像有字体/资产接收槽
+   * （objsink.c 的 obj_features()）。有就走和固件、平面同一条 objPush（网关的块推送端点），
+   * 没有就退回 0x47 那条老路 —— §7 要求字库/资产不再有第二条写路径。 */
+  async function assetSink() {
+    if (!window.OTA_CORE || typeof ble.objPushBlock !== 'function') return false;
+    try {
+      const hello = await ble.command([0x2e], (p) => p[0] === 0xae && p.length >= 2, 4000, 'HELLO');
+      if (hello.length < 6) return false;          // AE 01 = the 8250 R: firmware kind only
+      return (hello[5] & 0x04) !== 0;              // bit2 = OBJ_FEAT_ASSET
+    } catch (e) {
+      return false;                                // no HELLO: an old image, keep 0x47
+    }
+  }
+
+  async function uploadAsset(size, crc, started) {
+    const O = window.OTA_CORE;
+    const id = O.objId(3, size, crc);
+    status('fontStatus', `写入 U5 资产槽（对象 kind 3，网关块推送）：${F.kb(size)}…`);
+    const result = await O.objPush(ble, {
+      body: blob, len: size, crc, seq: 0,
+      sha: new Uint8Array(32), sig: new Uint8Array(64), keyId: 0,
+    }, {
+      kind: 3, meta: id,
+      log: (line) => console.log('[font kind3] ' + line),
+      stage: (name) => status('fontStatus', name + '（kind 3）…'),
+      progress: (sent, total) => {
+        $('fontProgress').value = total ? sent / total : 0;
+        const rate = sent / Math.max(0.05, (Date.now() - started) / 1000);
+        status('fontStatus', `已写 ${(100 * sent / total).toFixed(1)}% · ${(rate / 1024).toFixed(1)} KB/s`);
+      },
+    });
+    $('fontProgress').value = 1;
+    const secs = ((Date.now() - started) / 1000).toFixed(0);
+    status('fontStatus', `写完了：${F.kb(size)} 由价签逐页回读并校验（kind 3，` +
+      (result.blocks || 0) + ` 个 4 KiB 块，${secs} s，CRC ${F.hex(crc, 8)}）。`
+      + ' 现在给价签断电重启 —— 字库只在开机那一次加载（pak_init_u5），重启前画的还是旧字库。', 'good');
+  }
+
   async function upload() {
     if (uploading) return;
     if (!blob) throw new Error('先生成字库');
@@ -645,6 +687,7 @@
     const crc = F.crc32(blob);
     const started = Date.now();
     try {
+      if (await assetSink()) return await uploadAsset(size, crc, started);
       status('fontStatus', '正在查询 ATT MTU…');
       const mtu = await ble.queryMtu();
       const payload = Math.min(242, mtu - 5);
@@ -728,7 +771,9 @@
     const connected = !!(link && link.connected);
     const hasDevice = !!(link && link.hasDevice);
     const label = link?.name || '';
-    $('fontUpload').disabled = uploading || generating || !blob || !hasDevice;
+    // CAPS 说没有字库槽：写入没有意义，按钮应当关掉（§6 的同一规则用在字库页）。
+    const noSlots = !!fontSlots && fontSlots.length === 0;
+    $('fontUpload').disabled = uploading || generating || !blob || !hasDevice || noSlots;
     $('fontBuild').disabled = generating || uploading;
     $('fontLinkBadge').textContent = !hasDevice ? '未连接' : label + (connected ? ' · 传输中' : ' · 未连接');
     $('fontLinkBadge').classList.toggle('ble-connected', connected);
@@ -736,7 +781,9 @@
       ? '蓝牙直连需要 HTTPS（或 localhost）和支持 Web Bluetooth 的 Chrome / Edge；生成字库不需要蓝牙。'
       : !hasDevice
         ? '先在右上角选价签，写入时才连接、写完自动断开。'
-        : '';
+        : noSlots
+          ? '这台设备的 CAPS 没有列出字库槽，写不进去（它可能只做固件升级）。'
+          : '';
     $('fontSupport').hidden = !hint;
     $('fontSupport').textContent = hint;
   }
@@ -865,7 +912,39 @@
   }
 
   bind();
-  if (ble) ble.subscribe((state) => { link = state; updateControls(); });
+  if (ble) {
+    ble.subscribe((state) => {
+      link = state;
+      updateControls();
+      void syncFontSlots(state);
+    });
+  }
+
+  /* 字库槽来自设备（APPS §3.2 的 `fonts[]`）：这是"这台设备有哪些字库、认哪些字符集"的唯一来源。
+   * CAPS 说一个槽都没有（例如救援镜像）就不该让"写入"亮着；有槽就把它列在状态行里。
+   * 四档打包预设仍然是打包器自己的选项 —— `fonts[]` 只有 id/name/kinds，没有覆盖范围信息。 */
+  async function syncFontSlots(state) {
+    const addr = state && state.hasDevice ? state.tagKey || '' : '';
+    if (!addr) {
+      fontAddr = '';
+      fontSlots = null;
+      updateControls();
+      return;
+    }
+    if (addr === fontAddr) return;
+    fontAddr = addr;
+    fontSlots = null;
+    const handle = window.INK_CAPS ? await window.INK_CAPS.for(addr).catch(() => null) : null;
+    if (addr !== fontAddr) return;
+    fontSlots = handle ? handle.fonts : null;
+    if (fontSlots && fontSlots.length) {
+      status('fontStatus', '设备自报的字库槽：' +
+        fontSlots.map((f) => f.name + (f.kinds.length ? '（' + f.kinds.join('/') + '）' : '')).join('、'), '');
+    } else if (fontSlots && !fontSlots.length) {
+      status('fontStatus', '这台设备的 CAPS 没有列出字库槽（只做固件升级的镜像？），写入会被拒绝。', 'warn');
+    }
+    updateControls();
+  }
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);

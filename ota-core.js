@@ -268,6 +268,27 @@
   // status frame instead of trusting the write acknowledgements.
   const OBJ_SYNC_BYTES = 8192;
   const OBJ_MIN_MTU = 101;        // 0x22 carries 97 bytes of payload
+  /* Block mode (docs/DEVICE_CAPS_PLAN.md §7). The gateway's block endpoint takes a body of up to
+   * 8 KiB and puts the 0x21 framing on the tag itself, so one HTTP request replaces ~19 answered ATT
+   * writes; that is the whole difference between a page-driven OTA at 0.67 KB/s and the CLI's
+   * 1.8 KB/s. OBJ_BLOCK is the body size, OBJ_SEG/OBJ_SEGWAIT/OBJ_WIN/OBJ_GAP are what
+   * tools/objpush.py passes for the 8359 profile (blk 4096, seg 2048, segwait 1500, w 4, gap 3) -
+   * those are the settings the 1.8 KB/s was measured with, not an invented default. */
+  const OBJ_BLOCK = 4096;
+  const OBJ_BLOCK_MIN = 512;      // the endpoint refuses a shorter body
+  const OBJ_SEG = 2048;
+  const OBJ_SEGWAIT = 1500;
+  const OBJ_WIN = 4;
+  const OBJ_GAP = 3;
+  /* How long to wait for the A0 to 0x20. The 8359 slot's BEGIN answers in well under a second; the
+   * 8250's `img_cmd_begin()` erases 12 U5 sectors *before* it answers, which is why objpush.py's
+   * 8250 profile uses begin_wait 30 s. A timeout is NOT a reason to resend 0x20 - the session is
+   * already open on the tag, and a second BEGIN is answered with status 7 (objcore.c: one session,
+   * 0x24 first). */
+  const OBJ_BEGIN_MS = 60000;
+  const OBJ_BEGIN_MS_8250 = 30000;
+  const OBJ_ERR_STATE = 7;        // "状态不允许": a session was already receiving
+  const OBJ_ERR_AGAIN = 16;       // "稍后再试": the 8250's panel is still powering on - resend BEGIN
 
   function putU32(out, at, value) {
     out[at] = value & 255;
@@ -276,15 +297,35 @@
     out[at + 3] = (value >>> 24) & 255;
   }
 
-  function objBegin(kind, len, crc, seq) {
-    const frame = new Uint8Array(15);
+  /* 0x20 BEGIN <kind:1> <len:4> <crc:4> <seq:4> <meta_len:1> <meta...>.
+   * `meta` is absent for the firmware slot (kind 0) and 12 bytes for the planes (kind 1/2, the frame
+   * id) and the asset pack (kind 3, the object id). */
+  function objBegin(kind, len, crc, seq, meta) {
+    const extra = meta ? Array.from(meta) : [];
+    if (extra.length > 12) throw new Error('0x20 的 META 最多 12 字节');
+    const frame = new Uint8Array(15 + extra.length);
     frame[0] = OBJ.BEGIN;
     frame[1] = kind & 255;
     putU32(frame, 2, len >>> 0);
     putU32(frame, 6, crc >>> 0);
     putU32(frame, 10, seq >>> 0);
-    frame[14] = 0;                // meta_len: a firmware package carries no meta
+    frame[14] = extra.length;
+    frame.set(extra, 15);
     return frame;
+  }
+
+  /* The 12-byte object id a kind-1/2/3 session carries. Its only job is to let the tag tell "the same
+   * object again" (resume) from "a different one" (start over), so it is derived from the object
+   * itself: kind + length + CRC-32. Deterministic across reloads, which is what a resume needs. */
+  function objId(kind, len, crc) {
+    const id = new Uint8Array(12);
+    id[0] = kind & 255;
+    putU32(id, 1, len >>> 0);
+    putU32(id, 5, crc >>> 0);
+    id[9] = 0x49; // 'I'
+    id[10] = 0x44; // 'D'
+    id[11] = 1;
+    return id;
   }
 
   function objData(off, body, from, count) {
@@ -308,6 +349,14 @@
     return frame;
   }
 
+  /* The app kinds carry no signature. The planes are checked against the CRC the BEGIN declared, the
+   * asset pack re-reads its own FNT1 directory, so the END payload is empty: tools/objpush.py's
+   * build_end() is exactly this one byte (`b"\x22"`), and the receivers accept n == 1 there
+   * (rcmd.c's appliance kinds) - unlike the firmware slot, whose 0x22 carries sha+sig+key id. */
+  function objEndApp() {
+    return new Uint8Array([OBJ.END]);
+  }
+
   function objStatus() {
     return new Uint8Array([OBJ.STATUS]);
   }
@@ -316,35 +365,111 @@
     return new Uint8Array([OBJ.ABORT]);
   }
 
-  /* Push a firmware package over the unified object transport.
+  /* Push one object over the unified object transport.
    *
    * `ble` is the page's transport (Web Bluetooth or the gateway's HTTP relay); it has to provide
    * queryMtu(), command(frame, matcher, timeoutMs, what) and writeWithResponse(frame) - the same three the
-   * legacy sender already used, so both hosts work unchanged.
+   * legacy sender already used, so both hosts work unchanged. It MAY provide
+   * objPushBlock(off, bytes, opts), which sends one block body to the gateway's POST /api/ble/obj/push
+   * (docs/DEVICE_CAPS_PLAN.md §7) and answers { ok, tag, sent, short }; `tag` is the byte count the tag
+   * itself acknowledged. Without it (Web Bluetooth) every byte goes out as a 0x21 frame, one answered
+   * write per packet - correct, and ~2.7x slower.
    *
-   * Returns { ok, resumeFrom, verified, frames }. Throws with a readable message for every refusal; a
-   * refusal means the tag did not start (or aborted) a session, so nothing was installed.
+   * hooks:
+   *   kind         object kind (0 firmware slot, 1/2 plane, 3 asset/font pack). Default 0.
+   *   meta         0..12 byte META for kinds 1/2/3 (frame id / object id). Default none.
+   *   blockMode    false forces the per-frame path even when the transport offers the block endpoint.
+   *   endWithKeyId false sends the 8250 R's 97-byte 0x22 (no key id).
+   *   endPayload   false sends a bare 0x22 (no sha/sig/key id) - the app kinds 1/2/3, whose sink
+   *                verifies the body itself.
+   *
+   * Returns { ok, resumeFrom, verified, frames, blocks }. Throws with a readable message for every
+   * refusal; a refusal means the tag did not start (or aborted) a session, so nothing was installed.
    */
   async function objPush(ble, pkg, hooks = {}) {
     const log = hooks.log || function () {};
     const stage = hooks.stage || function () {};
     const progress = hooks.progress || function () {};
     const body = pkg.body;
+    const kind = hooks.kind === undefined ? OBJ.KIND_SLOT : hooks.kind;
+    const meta = hooks.meta || null;
+    // Only the firmware slot's END carries sha+sig+key id, and only that frame is over 100 B; an
+    // app-kind session ends with a bare 0x22 and works on any MTU.
+    const endApp = hooks.endPayload === false;
     const mtu = await ble.queryMtu();
-    if (mtu < OBJ_MIN_MTU) {
+    if (!endApp && mtu < OBJ_MIN_MTU) {
       throw new Error('当前 ATT MTU 为 ' + mtu + '，0x22 的 97 B 帧需要至少 ' + OBJ_MIN_MTU +
         '，请换设备或靠近价签');
     }
     const chunk = Math.max(16, Math.min(220, mtu - 5));
+    // The endpoint only exists on a gateway; a direct-Bluetooth transport has none.
+    let block = typeof ble.objPushBlock === 'function' && hooks.blockMode !== false
+      ? ble.objPushBlock.bind(ble) : null;
+    // "adapting down for small objects": never ask for a block bigger than the object, and never
+    // below the endpoint's floor.
+    const blockSize = Math.max(OBJ_BLOCK_MIN, Math.min(OBJ_BLOCK, body.length));
+    let blocks = 0;
 
     stage('检查');
-    const a0 = await ble.command(objBegin(OBJ.KIND_SLOT, pkg.len, pkg.crc, pkg.seq),
-      (p) => p[0] === 0xa0 && p.length === 6, 60000, '对象会话开始（0x20）');
+    const beginTimeout = hooks.beginTimeoutMs || OBJ_BEGIN_MS;
+    const deadline = Date.now() + beginTimeout;
+    const abortSession = (what) => ble.command(objAbort(),
+      (p) => p[0] === 0xa4 && p.length >= 2, 4000, what);
+    let begins = 0, again = 0;
+    /* One 0x20, with the whole begin window as its answer timeout. A timeout is NOT a resend: the
+     * tag's session is already open (it just has not told us), and a second BEGIN would be answered
+     * with status 7. */
+    const beginOnce = async () => {
+      begins++;
+      try {
+        return await ble.command(objBegin(kind, pkg.len, pkg.crc, pkg.seq, meta),
+          (p) => p[0] === 0xa0 && p.length === 6, Math.max(1000, deadline - Date.now()),
+          '对象会话开始（0x20）');
+      } catch (e) {
+        if (/超时|timeout/i.test(String((e && e.message) || e))) {
+          throw new Error('0x20 在 ' + Math.round(beginTimeout / 1000) + ' 秒内没有应答：价签可能已经开始会话' +
+            '（擦除很慢），所以这里不重发 0x20。重试时页面会先发 0x24 把它清掉。');
+        }
+        throw e;
+      }
+    };
+    /* Status 16 (OBJ_ERR_AGAIN) is the 8250's "the panel is still powering on": it deliberately
+     * refuses BEGIN while PANEL_START settles and has NOT opened a session, so re-sending is safe
+     * (objpush.py's open_obj() loops on it inside its begin_wait). Repeat every ~300 ms until the
+     * begin window is gone, then say so instead of surfacing a status the user cannot act on. */
+    const begin = async () => {
+      for (;;) {
+        const a = await beginOnce();
+        if (a[1] !== OBJ_ERR_AGAIN) return a;
+        again++;
+        if (Date.now() + 300 >= deadline) {
+          throw new Error('0x20 一直被回答「' + (OBJ_STATUS[OBJ_ERR_AGAIN] || OBJ_ERR_AGAIN) +
+            '」（屏幕还在启动）：' + Math.round(beginTimeout / 1000) + ' 秒的窗口用完了（' + begins +
+            ' 次 BEGIN，最后状态 ' + a[1] + '）。超时的 0x20 不重发；重试时页面会先发 0x24。');
+        }
+        log('0x20 回答「' + (OBJ_STATUS[a[1]] || a[1]) + '」（屏幕还在启动），300 ms 后重发 BEGIN（第 ' +
+          (again + 1) + ' 次）');
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    };
+    let a0 = await begin();
+    if (a0[1] === OBJ_ERR_STATE && hooks.abortFirst) {
+      // objpush.py's --abort-first, in the one place a stale session can appear: an earlier run
+      // that died before its 0x22/0x24 left the tag in ST_RECV, and from then on *every* BEGIN is
+      // answered 7 until a 0x24 arrives. One abort, one retry, then report the tag's own status.
+      log('0x20 回答「' + (OBJ_STATUS[a0[1]] || a0[1]) + '」：价签上还挂着一个会话，发 0x24 后只重试一次');
+      await abortSession('清掉僵死会话（0x24）').catch(() => log('0x24 没有应答，继续重试 0x20'));
+      a0 = await begin();
+      if (a0[1] === OBJ_ERR_STATE) {
+        throw new Error('价签拒绝开始：' + (OBJ_STATUS[a0[1]] || ('状态 0x' + a0[1].toString(16))) +
+          '（0x24 已清过一次，仍有会话在收：先用 CLI 收尾或让价签超时复位）');
+      }
+    }
     if (a0[1] !== 0) {
       const why = OBJ_STATUS[a0[1]] || ('状态 0x' + a0[1].toString(16));
       if (a0[1] === 3) {
-        throw new Error('这个镜像不收 kind 0 固件（' + why + '）：8250 的固件要走 R，8359 要确认构建里带 ' +
-          'TAG_OTA_SLOT；平面/字库不走这条通道。');
+        throw new Error('这个镜像不收 kind ' + kind + '（' + why + '）：8250 的固件要走 R，8359 要确认构建里带 ' +
+          'TAG_OTA_SLOT；平面/字库走各自的 kind。');
       }
       throw new Error('价签拒绝开始：' + why);
     }
@@ -356,9 +481,68 @@
     else log('0x20 已接受：从 0 开始，' + body.length.toLocaleString() + ' B');
     progress(off, body.length);
 
+    // One 0x23 question: the tag's own "how many bytes do I have". Throws when the tag has stopped
+    // accepting (a failed session), which no retry can fix.
+    const askTag = async () => {
+      const st = await ble.command(objStatus(), (p) => p[0] === 0xa3 && p.length >= 11, 8000,
+        '读取接收进度（0x23）');
+      const state = st[2];
+      const received = (st[3] | (st[4] << 8) | (st[5] << 16) | (st[6] << 24)) >>> 0;
+      if (st[1] !== 0 || state !== 1) {
+        throw new Error('价签已停止接收（' + (OBJ_STATE[state] || ('state ' + state)) + '，last 0x' +
+          (st[9] | 0).toString(16) + '）');
+      }
+      return received;
+    };
+
+    const is404 = (e) => !!(e && (e.status === 404 || e.statusCode === 404 ||
+      /(^|\D)404(\D|$)/.test(String((e && e.message) || e))));
+
     let nextSync = off + OBJ_SYNC_BYTES;
     try {
       while (off < body.length) {
+        if (block) {
+          const size = Math.min(blockSize, body.length - off);
+          let answer = null;
+          try {
+            answer = await block(off, body.subarray(off, off + size), {
+              seg: Math.min(OBJ_SEG, size), segwait: OBJ_SEGWAIT, win: OBJ_WIN, gap: OBJ_GAP,
+            });
+          } catch (e) {
+            if (is404(e)) {
+              // An old gateway has no /api/ble/obj/push: the per-frame 0x21 path is the fallback.
+              block = null;
+              log('网关没有 /api/ble/obj/push（' + ((e && e.message) || e) + '），退回逐帧 0x21');
+              continue;
+            }
+            throw e;
+          }
+          blocks++;
+          const tag = answer && Number.isFinite(Number(answer.tag)) ? Number(answer.tag) >>> 0 : 0;
+          let received = tag > off ? tag : 0;
+          // §7: reconcile with 0x23 after every block, the way tools/objpush.py does. The endpoint's
+          // `tag` is the gateway's own reconciliation; asking the tag again is what catches a block
+          // whose answer was optimistic, and it costs one round trip per 4 KiB.
+          try {
+            const got = await askTag();
+            if (!received || got < received) received = got;
+          } catch (e) {
+            const fatal = /停止接收|state/.test(String((e && e.message) || e));
+            if (fatal) throw e;
+            log('进度查询失败，继续发送：' + ((e && e.message) || e));
+          }
+          if (!received || received <= off) {
+            // No forward progress: one more 0x23 before giving up, exactly like the CLI's fallback.
+            received = await askTag();
+            if (received <= off) {
+              throw new Error('这一块没有任何进展（价签停在 ' + received.toLocaleString() + ' B）');
+            }
+          }
+          off = Math.min(received, body.length);
+          progress(off, body.length);
+          nextSync = off + OBJ_SYNC_BYTES;
+          continue;
+        }
         const count = Math.min(chunk, body.length - off);
         await ble.writeWithResponse(objData(off, body, off, count));
         off += count;
@@ -389,13 +573,14 @@
       }
 
       stage('校验/暂存');
-      const a2 = await ble.command(objEnd(pkg.sha, pkg.sig, pkg.keyId, hooks.endWithKeyId !== false),
-        (p) => p[0] === 0xa2 && p.length >= 2, 180000, '固件校验（0x22）');
+      const a2 = await ble.command(endApp ? objEndApp()
+        : objEnd(pkg.sha, pkg.sig, pkg.keyId, hooks.endWithKeyId !== false),
+      (p) => p[0] === 0xa2 && p.length >= 2, 180000, endApp ? '对象收尾（0x22）' : '固件校验（0x22）');
       if (a2[1] !== 0) {
         throw new Error('价签验签/安装失败：' + (OBJ_STATUS[a2[1]] || ('状态 0x' + a2[1].toString(16))));
       }
       progress(body.length, body.length);
-      return { ok: true, resumeFrom, verified: a2.length >= 7 ? a2[6] : 1 };
+      return { ok: true, resumeFrom, verified: a2.length >= 7 ? a2[6] : 1, blocks };
     } catch (error) {
       try {
         await ble.command(objAbort(), (p) => p[0] === 0xa4 && p.length >= 2, 4000, '放弃对象会话（0x24）');
@@ -410,6 +595,8 @@
   return {
     HEADER, MANIFEST, META_LEN, VERSIONS, PRODUCTS, MIN_IMAGE, MAX_IMAGE,
     KEYS, describeVersion, parsePackage, verifyPackage, crc32, hex, hexToBytes, bytesEqual,
-    OBJ, OBJ_STATUS, OBJ_STATE, objBegin, objData, objEnd, objStatus, objAbort, objPush,
+    OBJ, OBJ_STATUS, OBJ_STATE, OBJ_BLOCK, OBJ_SEG, OBJ_SYNC_BYTES,
+    OBJ_BEGIN_MS, OBJ_BEGIN_MS_8250,
+    objBegin, objData, objEnd, objEndApp, objStatus, objAbort, objId, objPush,
   };
 });

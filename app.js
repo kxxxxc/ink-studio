@@ -64,9 +64,13 @@
     photo: '照片',
   };
 
+  /* 空白画布的默认尺寸，只在“还没有任何设备自报规格、浏览器也没有存档”时用一次。它不是选中
+   * 哪台机型：docs/DEVICE_CAPS_PLAN.md §6 要求画布来自设备（CAPS 的 panel，或 8359 的 0x17 帧），
+   * 所以这里刻意用 'custom' 而不是 '800x480' 那个机型 id，选择器在设备自报之前保持可手选。 */
+  const DEFAULT_CANVAS = { w: 800, h: 480, colorMode: 'bwr' };
   const state = {
-    panelId: '800x480',
-    w: 800, h: 480,
+    panelId: 'custom',
+    w: DEFAULT_CANVAS.w, h: DEFAULT_CANVAS.h,
     portrait: false,   // 编辑方向：false=横版（默认）；true=竖版。w/h 始终是当前编辑画布尺寸
     colorMode: 'bwr',
     layers: [], activeLayer: null, drawing: false, erasing: false,
@@ -2535,6 +2539,57 @@
     }
   }
 
+  /* 设备自报的画布（docs/DEVICE_CAPS_PLAN.md §6）：w/h/颜色数来自价签自己 —— CAPS 的 `panel`，
+   * 没有 CAPS 时是 8359 的 0x17 帧，再没有就是这台浏览器上次记下的规格。页面里没有“先选中
+   * 800×480 再去适配”这条路：选中价签那一刻画布就变成它自报的规格，选择器成为只读的一行。
+   * 颜色模式仍按设备报的颜色数/层名换算，不查机型表。 */
+  function deviceColorMode(spec) {
+    if (spec?.mode && Object.hasOwn(PANELS.modes, spec.mode)) return spec.mode;
+    const colors = Number(spec?.colors) || 0;
+    const planes = Array.isArray(spec?.planes) ? spec.planes.map(String) : [];
+    if (colors >= 7) return 'seven';
+    if (colors >= 4) return 'gray4';
+    if (planes.includes('red')) return 'bwr';
+    if (planes.includes('yellow')) return 'bwy';
+    return 'bw';
+  }
+
+  function applyDevicePanel(spec, label) {
+    if (!spec) return false;
+    const w = clamp(Math.round(Number(spec.w)) || 0, 8, 1024);
+    const h = clamp(Math.round(Number(spec.h)) || 0, 8, 1024);
+    if (w < 8 || h < 8) return false;
+    const mode = deviceColorMode(spec);
+    applyPanelSize(w, h, 'device', mode);
+    const select = $('panelSelect');
+    if (select) {
+      let option = select.querySelector('option[value="device"]');
+      if (!option) {
+        option = new Option('设备自报', 'device');
+        select.insertBefore(option, select.firstChild);
+      }
+      option.textContent = label || ('设备自报：' + w + ' × ' + h + ' ' + (PANELS.modes[mode]?.label || mode));
+      select.value = 'device';
+      select.disabled = true;
+    }
+    $('sizeCustom').hidden = true;
+    $('customW').disabled = true;
+    $('customH').disabled = true;
+    return true;
+  }
+
+  /* 没有设备可跟随时放开选择器：仍要能手工选一块屏做设计稿。 */
+  function clearDevicePanel() {
+    const select = $('panelSelect');
+    if (!select) return;
+    select.disabled = false;
+    $('customW').disabled = false;
+    $('customH').disabled = false;
+    const option = select.querySelector('option[value="device"]');
+    if (option) option.remove();
+    select.value = state.panelId === 'device' ? 'custom' : state.panelId;
+  }
+
   function applyPanelSize(w, h, id, mode = state.colorMode) {
     w = clamp(Math.round(w) || 400, 8, 1024);
     h = clamp(Math.round(h) || 300, 8, 1024);
@@ -2800,7 +2855,7 @@
     if (model) applyPanelSize(model.w, model.h, model.id);
     else if (panel) applyPanelSize(+panel[1], +panel[2], panel[0]);
     else if (q.has('w') && q.has('h')) applyPanelSize(+q.get('w'), +q.get('h'), 'custom');
-    else { const size = outDims(); applyPanelSize(size.w, size.h, state.panelId); }
+    else { const size = outDims(); applyPanelSize(size.w, size.h, 'custom', state.colorMode); }
 
     if (q.get('selftest')) {
       runSelfTest();
@@ -2818,6 +2873,8 @@
     setView: setView, setSplit: setSplit, repack: repack, drawHistogram: drawHistogram,
     setPortrait: setPortrait, outDims: outDims, outputCodes: outputCodes, outputCanvas: outputCanvas,
     errors: runtimeErrors, finishPendingRender: finishPendingRender,
+    // 设备自报的画布（CAPS / 0x17 / 上次记下的规格）：docs/DEVICE_CAPS_PLAN.md §6
+    applyDevicePanel: applyDevicePanel, clearDevicePanel: clearDevicePanel,
   };
 
   init();

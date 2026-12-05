@@ -8,7 +8,13 @@
   // that tab nor /api/card/cfg. Detect the shell statically (tabs.js loads after this file).
   const gatewayUI = !!document.getElementById('pageAdvanced') || document.body.classList.contains('studio-five');
   const CONFIG_HEAD = { 'X-Prism-Config': '1' };
-  const modeNames = ['', '月历', '日历 + 天气', '五天天气', '倒计时', '每日一言', '时间', '月相'];
+  /* An image without CAPS (docs/DEVICE_CAPS_PLAN.md §9 `legacy-8359`): the CT_MODE_* order the page
+   * was built around. It is a FALLBACK now, used only when the tag did not answer 0x2A. A device
+   * that reports CAPS gets its cards from `caps.cards` and never sees this table. */
+  const LEGACY_MODES = ['', '月历', '日历 + 天气', '五天天气', '倒计时', '每日一言', '时间', '月相'];
+  // CAPS/1 for the selected tag (§6): cards/ids/fields/ops all come from the device.
+  let capsHandle = null;
+  let capsAddr = '';
   const settingsIds = ['cardMode', 'cardWeek', 'cardLat', 'cardLon', 'cardCity',
     'cardCdTitle', 'cardCdDate', 'cardCdBody', 'cardQuoteRows'];
   const settingsKey = 'ink-studio-cards';
@@ -32,7 +38,22 @@
   const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const le16 = (v) => [v & 255, (v >>> 8) & 255];
   const cardMode = () => Number($('cardMode').value);
-  const weatherMode = (mode) => mode === 2 || mode === 3;
+  const legacyWeatherMode = (mode) => mode === 2 || mode === 3;
+  // The card the device says this id is (CAPS), or null on a legacy image.
+  function currentCard() {
+    if (!capsHandle) return null;
+    const id = cardMode();
+    return capsHandle.cards.find((card) => card.id === id) || null;
+  }
+  function currentFields() {
+    const card = currentCard();
+    if (card) return card.fields;
+    const mode = cardMode();       // legacy image: the old per-mode form rules
+    if (mode <= 2) return ['ym'];
+    if (mode === 4) return ['title', 'body', 'date'];
+    if (mode === 5) return ['quote'];
+    return [];
+  }
   const code = (v) => weatherCodes[v] ?? 15;
   const bounded = (v, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number.isFinite(v) ? v : 0)));
   const temp = (v) => bounded(v, -128, 127) & 255;
@@ -51,21 +72,28 @@
     node.className = 'ble-status' + (kind ? ' ' + kind : '');
   }
 
-  const is8250 = () => link?.panel?.blobImage === true;
+  /* The old "is this the 8250?" probe, kept only inside the legacy path (docs/DEVICE_CAPS_PLAN.md
+   * §9 `legacy-8250`: no CAPS, no 0x17, so the cached geometry is all the page knows). A CAPS device
+   * never reaches it - its card, form and command bytes all come from the document. */
+  function legacy8250Panel() {
+    return !capsHandle && link?.panel?.blobImage === true;
+  }
 
-  function supportsCards() {
+  function legacyPanelSupported() {
     const panel = link?.panel;
-    return is8250() || (panel?.w === 800 && panel.h === 480 && panel.mode === 'bwr');
+    if (legacy8250Panel()) return true;
+    return panel?.w === 800 && panel.h === 480 && panel.mode === 'bwr';
   }
 
   /* 规格只有连着才读得到：没连过这台价签时 panel 为空，未知不等于不支持。原来这里要求
    * link.connected，而连接只在点按钮时才发生 —— “推送卡片”于是永远是灰的。现在把核对放
    * 到会话里（pushCard 开头），按钮只要求“选了价签”。缓存到的规格不符才提前禁用。 */
   function wrongPanel() {
+    if (capsHandle) return false;   // the device said what it can show; nothing to guess
     const panel = link?.panel;
     // Older gateway pages cached the geometry without the Blob capability.
     const oldCache = gatewayUI && !link?.connected && panel?.w === 400 && panel.h === 300 && panel.mode === 'bwr';
-    return !!panel && !oldCache && !supportsCards();
+    return !!panel && !oldCache && !legacyPanelSupported();
   }
   function panelLabel(spec) {
     const name = window.INK_PANELS?.modes?.[spec.mode]?.label || spec.mode;
@@ -77,14 +105,20 @@
     const blocked = link.busy || loading;
     const hasDevice = !!link.hasDevice;
     const wrong = wrongPanel();
-    const calendar8250 = is8250();
-    const unsupportedMode = calendar8250 && cardMode() !== 1;
+    const calendar8250 = legacy8250Panel();
+    const card = currentCard();
+    // CAPS: the device decides which cards exist; no CAPS: the old panel-shaped rule.
+    // "Not supported yet" is NOT a reason to disable the button before a session: the geometry is
+    // only known after connecting, and the check that matters runs inside pushCard(). The one
+    // exception is a device that reports no cards at all - there is nothing to push.
+    const noCards = !!capsHandle && capsHandle.cards.length === 0;
+    const unsupportedMode = !capsHandle && calendar8250 && cardMode() !== 1;
     const label = link.name || '';
     $('cardFields').disabled = blocked;
-    $('cardRead').disabled = blocked || !hasDevice;
-    $('cardPush').disabled = blocked || !hasDevice || !link.canConnect || wrong || unsupportedMode || !!link.transferPlane;
-    $('cardCalendar').hidden = cardMode() > 2 || calendar8250;
-    $('cardQuoteNext').hidden = cardMode() !== 5;
+    $('cardRead').disabled = blocked || !hasDevice || noCards;
+    $('cardPush').disabled = blocked || !hasDevice || !link.canConnect || wrong || unsupportedMode ||
+      noCards || !!link.transferPlane;
+    $('cardQuoteNext').hidden = !!capsHandle || cardMode() !== 5;
     $('cardQuoteNext').disabled = $('cardPush').disabled;
     $('cardLink').textContent = !hasDevice ? '未连接' : label + (link.connected ? ' · 传输中' : ' · 未连接');
     $('cardLink').classList.toggle('ble-connected', link.connected);
@@ -93,8 +127,14 @@
     else if (!hasDevice) hint = '请先在右上角选择价签；空闲时不会连接。';
     else if (wrong) hint = '当前价签不支持此页的本机卡片：' + panelLabel(link.panel) + '。';
     else if (link.transferPlane) hint = '价签正在接收图片，请先完成或中止传图。';
-    else if (unsupportedMode) hint = '这台 8250 在此页支持月历，请选择「月历」。';
+    else if (capsHandle && !capsHandle.cards.length) {
+      hint = '这台设备的 CAPS 里没有卡片（' + (capsHandle.role === 'rescue' ? '救援镜像只做固件升级' : '这张镜像不画卡') + '）。';
+    } else if (unsupportedMode) hint = '这台 8250 在此页支持月历，请选择「月历」。';
     else if (calendar8250) hint = '同步本机日期后显示当月，周日为每周起始。';
+    else if (capsHandle && card) {
+      hint = '卡片与输入项来自设备自报：' + card.name + '（id ' + card.id + '，' +
+        (card.fields.length ? card.fields.join('/') : '无输入') + '）。';
+    }
     $('cardLinkHint').textContent = hint;
   }
 
@@ -111,8 +151,53 @@
         if (typeof saved?.[id] === 'string') $(id).value = saved[id];
       }
     } catch { /* Use the default form values. */ }
-    if (!modeNames[cardMode()]) $('cardMode').value = '1';
+    if (!LEGACY_MODES[cardMode()]) $('cardMode').value = '1';
     if ($('cardWeek').value !== '1') $('cardWeek').value = '0';
+  }
+
+  /* The picker is the device's card list when it has CAPS: id + name, nothing else. A device with
+   * no cards (a rescue image) shows an empty picker and the push button stays disabled. Without
+   * CAPS the legacy table is installed - it is data for the fallback, not a model decision. */
+  function applyModeOptions() {
+    const select = $('cardMode');
+    if (!select) return;
+    const wanted = select.value || '1';
+    if (capsHandle && capsHandle.cards.length) {
+      select.replaceChildren(...capsHandle.cards.map((card) => new Option(card.name, String(card.id))));
+      select.value = capsHandle.cards.some((card) => String(card.id) === wanted)
+        ? wanted : String(capsHandle.cards[0].id);
+      select.disabled = false;   // 可以选卡，但只能选设备列出来的那几张
+    } else if (capsHandle) {
+      // 设备自报"没有卡片"（救援镜像，§4 的 cards 为空）：给一个空选择器和一句说明，不是一张
+      // 从别处捡来的表。
+      select.replaceChildren();
+      select.disabled = true;
+    } else {
+      select.disabled = false;
+      select.replaceChildren(...LEGACY_MODES.slice(1).map((name, i) => new Option(name, String(i + 1))));
+      select.value = LEGACY_MODES[Number(wanted)] ? wanted : '1';
+    }
+    updateForm();
+  }
+
+  /* CAPS for the selected tag, shared with the image and OTA tabs through INK_CAPS's own cache.
+   * It costs one gateway request per address per page life, and the gateway caches it for 10 min. */
+  async function syncCaps(state) {
+    const addr = state && state.hasDevice ? state.tagKey || '' : '';
+    if (!addr) {
+      capsAddr = '';
+      capsHandle = null;
+      applyModeOptions();
+      return;
+    }
+    if (addr === capsAddr) return;
+    capsAddr = addr;
+    capsHandle = null;
+    applyModeOptions();
+    const handle = window.INK_CAPS ? await window.INK_CAPS.for(addr).catch(() => null) : null;
+    if (addr !== capsAddr) return;
+    capsHandle = handle;
+    applyModeOptions();
   }
 
   function quoteRows() {
@@ -123,21 +208,28 @@
   }
 
   function updateForm() {
+    const fields = currentFields();
+    const card = currentCard();
+    const family = card ? card.family : '';
     const mode = cardMode();
-    $('cardWeather').hidden = !weatherMode(mode);
-    $('cardCountdown').hidden = mode !== 4;
-    $('cardQuotes').hidden = mode !== 5;
-    $('cardTextHint').hidden = mode !== 4 && mode !== 5;
-    $('cardClockHint').hidden = mode !== 6;
-    $('cardMoonHint').hidden = mode !== 7;
-    if (mode === 4) {
+    /* 输入项由设备给的 `fields` 决定（§3.3 只定义 title/body/date/ym/quote），额外面板由渲染族
+     * 决定（weather/day 需要位置）。没有一个分支认识机型。 */
+    const needsPlace = card ? (family === 'weather' || family === 'day') : legacyWeatherMode(mode);
+    $('cardWeather').hidden = !needsPlace;
+    $('cardCalendar').hidden = !fields.includes('ym');
+    $('cardCountdown').hidden = !(fields.includes('title') || fields.includes('body') || fields.includes('date'));
+    $('cardQuotes').hidden = !fields.includes('quote');
+    $('cardTextHint').hidden = !fields.includes('title') && !fields.includes('body');
+    $('cardClockHint').hidden = card ? family !== 'clock' : mode !== 6;
+    $('cardMoonHint').hidden = card ? family !== 'moon' : mode !== 7;
+    if (fields.includes('date')) {
       const target = $('cardCdDate').valueAsNumber;
       const today = Date.parse(dateKey(new Date()));
       const days = Number.isFinite(target) ? `距目标 ${Math.max(0, Math.round((target - today) / 86400000))} 天 · ` : '';
       const metrics = ['cardCdTitle', 'cardCdBody'].map((id) => encoder.encode($(id).value.trim()).length);
       $('cardCdNote').textContent = `${days}标题 ${metrics[0]}/47 B · 正文 ${metrics[1]}/119 B`;
     }
-    if (mode === 5) {
+    if (fields.includes('quote')) {
       const rows = quoteRows();
       const size = rows.reduce((n, [body, source]) => n + 2 + encoder.encode(body + source).length, 6);
       $('cardQuoteNote').textContent =
@@ -448,10 +540,10 @@
     return reply;
   }
 
-  async function readCard() {
+  async function readCard(op = 0x46) {
     // 0.6.x C6: opcode + 17 bytes. The first 13 payload bytes keep the old
     // layout; the last four are pre_ms and total_ms (u16BE each).
-    const p = await request([0x46], 0xc6, 18, '读取卡片状态');
+    const p = await request([op], op | 0x80, 18, '读取卡片状态');
     return { mode: p[1], weather: p[3], rest: p[4], flags: p[5], busyMs: (p[6] << 8) | p[7],
       clock: p[8] & 1, month: p[9], day: p[10], quotes: p[11], slot: p[12],
       countdown: p[13] & 1, fonts: p[13] & 4,
@@ -531,16 +623,19 @@
     if (got !== blob.length || p[4] !== count) throw new Error('一言回读的长度或条数不符');
   }
 
-  async function refreshCard(summary) {
+  async function refreshCard(summary, op = 0x45) {
     const startedAt = Date.now();
     status(summary + ' 正在请求刷屏…');
     let reply;
-    try { reply = await ble.requestCardRefresh(); }
+    try { reply = await ble.requestCardRefresh(op); }
     catch (error) { throw new Error(summary + ' 刷新请求发送失败：' + error.message, { cause: error }); }
-    if (reply && (reply[0] !== 0xc5 || reply.length !== 3 || reply[1] !== 0 || reply[2] > 1)) {
+    // 回执永远是 <op|0x80> <ok> …；只有 8359 的 0xC5 还多一个「这次画不画」字节。
+    const expected = (op | 0x80) & 0xff;
+    if (reply && (reply[0] !== expected || reply.length < 2 || reply[1] !== 0 ||
+        (expected === 0xc5 && (reply.length !== 3 || reply[2] > 1)))) {
       throw new Error(summary + ' 刷新回执异常，请读取价签状态。');
     }
-    if (reply?.[2] === 0) {
+    if (expected === 0xc5 && reply?.[2] === 0) {
       status(summary + ' 价签报告本次跳过刷屏，请查看当前屏幕内容。', 'warn');
       return;
     }
@@ -553,36 +648,81 @@
     status(summary + ' ' + result + ' 请查看屏幕确认。', 'warn');
   }
 
-  async function pushCard() {
+  /* 一次推送需要知道的东西，两个来源各填一份：
+   *   caps     = 设备自报（cards[] 的 id/family/fields + ops.card/show/status）
+   *   legacy   = 无 CAPS 的镜像，沿用今天这张硬编码表（仅 fallback，见 §9）
+   * 后面的流程只读这份 profile，不再有第二个“机型判断”。 */
+  function pushProfile() {
+    const ops = capsHandle ? capsHandle.ops : null;
+    const card = currentCard();
+    if (ops && card) {
+      // §4 的位置约定：card[0] 版式、card[1] 刷新、card[2] 读回；只有一字节的设备是"选卡即刷"。
+      return {
+        caps: true, name: card.name, id: card.id, fields: card.fields, family: card.family,
+        opLayout: ops.card[0], opRender: ops.card[1] || 0, opRead: ops.card[2] || 0,
+        opShow: ops.show[0] || 0, full: ops.card.length >= 2,
+        week: card.fields.includes('ym'),
+        rest: card.fields.includes('ym'),
+        weather: card.family === 'weather',
+        countdown: card.fields.includes('title') && card.fields.includes('date'),
+        quotes: card.fields.includes('quote'),
+        moon: card.family === 'moon',
+        needsPlace: card.family === 'weather' || card.family === 'day',
+      };
+    }
     const mode = cardMode();
-    if (is8250()) {
-      if (mode !== 1) throw new Error('这台 8250 在此页支持月历，请选择「月历」。');
+    return {
+      caps: false, name: LEGACY_MODES[mode] || '卡片', id: mode, fields: currentFields(), family: '',
+      opLayout: 0x44, opRender: 0x45, opRead: 0x46, opShow: 0x14, full: true,
+      week: mode <= 2, rest: mode <= 2, weather: legacyWeatherMode(mode), countdown: mode === 4,
+      quotes: mode === 5, moon: mode === 7, needsPlace: legacyWeatherMode(mode),
+      legacy8250: legacy8250Panel(),
+    };
+  }
+
+  async function pushCard() {
+    if (capsHandle && !currentCard()) {
+      throw new Error(capsHandle.cards.length
+        ? '先选一张卡片'
+        : '这台设备的 CAPS 里没有卡片（' +
+          (capsHandle.role === 'rescue' ? '救援镜像只做固件升级' : '这张镜像不画卡') + '），没有可推送的内容。');
+    }
+    const p = pushProfile();
+    if (p.legacy8250) {
+      // legacy-8250 (§9): no CAPS, no 0x17, and its own select-card protocol. Only its month card
+      // exists in this page; the CAPS path above never comes through here.
+      if (cardMode() !== 1) throw new Error('这台 8250 在此页支持月历，请选择「月历」。');
       return push8250Calendar();
     }
-    // 会话已经读到当前价签的规格，先核对再取天气。
-    if (!supportsCards()) {
-      throw new Error('这些卡片需要 800 × 480 黑白红价签' +
-        (link?.panel ? '，当前连上的是 ' + panelLabel(link.panel) : '') + '。');
+    if (!p.caps) {
+      // 会话已经读到当前价签的规格，先核对再取天气。
+      if (!legacyPanelSupported()) {
+        throw new Error('这些卡片需要 800 × 480 黑白红价签' +
+          (link?.panel ? '，当前连上的是 ' + panelLabel(link.panel) : '') + '。');
+      }
     }
-    if (weatherMode(mode)) await ensureGatewayCfg();
-    const week = mode <= 2 ? Number($('cardWeek').value) : 0;
-    const countdown = mode === 4 ? countdownPacket() : null;
-    const quotes = mode === 5 ? quoteBlob(quoteRows()) : null;
-    const place = weatherMode(mode) ? location() : null;
+    if (!p.opLayout) throw new Error('这台设备的 CAPS 没有给出版式命令（ops.card 为空），卡片页不可用。');
+    if (p.caps && p.family === 'image') throw new Error('「' + p.name + '」就是传图：请到图片页发送图像。');
+    if (p.needsPlace) await ensureGatewayCfg();
+    const week = p.week ? Number($('cardWeek').value) : 0;
+    const countdown = p.countdown ? countdownPacket() : null;
+    const quotes = p.quotes ? quoteBlob(quoteRows()) : null;
+    const place = p.needsPlace ? location() : null;
     const year = new Date().getFullYear();
-    status('正在准备' + modeNames[mode] + '…');
+    status('正在准备' + p.name + '…');
     const [forecastData, holidays] = await Promise.all([
       place ? fetchWeather(place) : null,
-      mode <= 2 ? holidayRows(year) : null,
+      p.rest ? holidayRows(year) : null,
     ]);
     const now = new Date();
     const rows = now.getFullYear() === year ? holidays : null;
     const weather = forecastData ? weatherPacket(forecastData, dateKey(now)) : null;
-    const initial = await readCard();
-    if (mode === 7 && !(initial.flags & 0x20)) {
+    // 0x46 读回只有在设备把读回命令列进 ops.card 时才存在（§4 的第三个位置）。
+    const initial = p.opRead ? await readCard(p.opRead) : null;
+    if (p.moon && initial && !(initial.flags & 0x20)) {
       throw new Error('这台价签的固件不支持月相，请先升级价签。');
     }
-    const mtu = mode === 7 ? 23 : await ble.queryMtu();
+    const mtu = p.moon ? 23 : await ble.queryMtu();
     const payload = Math.min(243, mtu - 3);
     if (weather && weather.length > payload) {
       throw new Error(`此连接的 ATT MTU 为 ${mtu}，天气卡片需要至少 ${weather.length + 3}。请用支持较大 MTU 的设备连接。`);
@@ -594,48 +734,79 @@
      * as the tag running late by the same amount. */
     const at = new Date();
     // The tag receives civil time. The moon table and daily rollover use UTC+8.
-    const offset = mode === 7 ? 480 : -at.getTimezoneOffset();
+    const offset = p.moon ? 480 : -at.getTimezoneOffset();
     const civil = new Date(at.getTime() + offset * 60000);
     const month = civil.getUTCMonth() + 1;
     const day = civil.getUTCDate();
-    await setFrame([0x37, ...le16(civil.getUTCFullYear()), month, day,
-      civil.getUTCHours(), civil.getUTCMinutes(), civil.getUTCSeconds()],
-      0xb7, 2, mode === 7 ? '同步北京时间' : '同步本机时间');
     const notes = [];
-    if (rows) await sendRest(year, rows, payload);
-    else if (mode <= 2) notes.push('本次未同步调休表');
-    if (weather) await setFrame(weather, 0xc3, 2, '写入天气');
-    if (countdown) {
-      const p = await setFrame(countdown, 0xd0, 4, '写入倒计时');
-      if (p[2] || p[3]) notes.push(`标题缺 ${p[2]} 字，正文缺 ${p[3]} 字`);
+    if (p.full) {
+      await setFrame([0x37, ...le16(civil.getUTCFullYear()), month, day,
+        civil.getUTCHours(), civil.getUTCMinutes(), civil.getUTCSeconds()],
+        0xb7, 2, p.moon ? '同步北京时间' : '同步本机时间');
+      if (rows) await sendRest(year, rows, payload);
+      else if (p.rest) notes.push('本次未同步调休表');
+      if (weather) await setFrame(weather, 0xc3, 2, '写入天气');
+      if (countdown) {
+        const ack = await setFrame(countdown, 0xd0, 4, '写入倒计时');
+        if (ack[2] || ack[3]) notes.push(`标题缺 ${ack[2]} 字，正文缺 ${ack[3]} 字`);
+      }
+      if (quotes) {
+        status(`正在保存 ${quotes[4]} 条一言…`);
+        await sendQuotes(quotes, payload);
+        notes.push(`${quotes[4]} 条已通过 Flash 回读`);
+      }
+      if (initial && !initial.fonts && (p.quotes || p.countdown)) {
+        notes.push('价签未报告加载 U5 字库，部分字可能显示为方框');
+      }
     }
-    if (quotes) {
-      status(`正在保存 ${quotes[4]} 条一言…`);
-      await sendQuotes(quotes, payload);
-      notes.push(`${quotes[4]} 条已通过 Flash 回读`);
-    }
-    if (mode >= 4 && !initial.fonts) notes.push('价签未报告加载 U5 字库，部分字可能显示为方框');
     const city = encoder.encode(shortCity(place?.city ?? ''));
-    await setFrame([0x44, mode, week, 0, city.length, ...city], 0xc4, 2, '设置卡片版式');
-    const saved = await readCard();
-    if (saved.mode !== mode || !saved.clock || saved.month !== month || saved.day !== day ||
-        ((saved.flags >> 2) & 1) !== week || (weather && (saved.weather !== weather[1] || (saved.flags & 3) !== 3)) ||
-        (countdown && !saved.countdown) || (quotes && saved.quotes !== quotes[4])) {
-      throw new Error('价签读回的卡片状态与发送内容不一致');
+    if (p.full) {
+      await setFrame([p.opLayout, p.id ?? cardMode(), week, 0, city.length, ...city],
+        p.opLayout | 0x80, 2, '设置卡片版式');
+    } else {
+      // 只有一字节的设备（8250 的 0x32）：选卡即刷，帧里只有卡号。要写入的数据（倒计时/一言）
+      // 在这张 CAPS 里没有对应的命令字节，所以宁可拒绝也不发一帧它不认识的版式帧。
+      if (countdown || quotes || weather) {
+        throw new Error('这台设备的 CAPS 只给了选卡命令（ops.card=' + p.opLayout + '），' +
+          '没有倒计时/一言/天气的写入命令；这张卡需要先在固件里补上 ops 再推。');
+      }
+      const ack = await ble.command([p.opLayout, p.id], (packet) => packet[0] === (p.opLayout | 0x80), 8000, p.name);
+      if (ack[1]) throw new Error(p.name + '被价签拒绝（状态 ' + ack[1] + '）');
+      // 选卡即刷：这条设备路径没有单独的刷新/读回命令，也没有需要回读的数据帧。
+      status(p.name + ' 已切换（设备自报的选卡命令，选卡即刷）。' +
+        (notes.length ? '（' + notes.join('；') + '）' : ''), 'good');
+      return;
     }
-    await refreshCard(modeNames[mode] + '已写入' + (notes.length ? '（' + notes.join('；') + '）' : '') + '。');
+    const saved = p.opRead ? await readCard(p.opRead) : null;
+    if (saved) {
+      if (saved.mode !== (p.id ?? cardMode()) || !saved.clock || saved.month !== month || saved.day !== day ||
+          ((saved.flags >> 2) & 1) !== week || (weather && (saved.weather !== weather[1] || (saved.flags & 3) !== 3)) ||
+          (countdown && !saved.countdown) || (quotes && saved.quotes !== quotes[4])) {
+        throw new Error('价签读回的卡片状态与发送内容不一致');
+      }
+    }
+    await refreshCard(p.name + '已写入' + (notes.length ? '（' + notes.join('；') + '）' : '') + '。',
+      p.opRender || p.opShow || null);
   }
 
   async function showCardStatus() {
-    if (is8250()) {
+    if (legacy8250Panel()) {
       const p = await request8250([0x33], 23, '读取月历状态');
       status(`价签时间 ${(p[2] | (p[3] << 8))}-${pad(p[4])}-${pad(p[5])} ${pad(p[6])}:${pad(p[7])}:${pad(p[8])}` +
         ` · 月历字库${p[31] & 1 ? '内置' : p[20] ? '已加载' : '未加载'}` +
         (p[19] ? ' · 屏幕刷新中' : ''), 'good');
       return;
     }
-    const info = await readCard();
-    status(`${modeNames[info.mode] || '未知版式'} · ${info.clock ? `${pad(info.month)}-${pad(info.day)}` : '时间未同步'}` +
+    const opRead = capsHandle ? (capsHandle.ops.card[2] || 0) : 0x46;
+    if (!opRead) {
+      status('这台设备的 CAPS 没有列出读回命令（ops.card 第三位），读不到卡片状态。', 'warn');
+      return;
+    }
+    const info = await readCard(opRead);
+    const name = capsHandle
+      ? ((capsHandle.cards.find((card) => card.id === info.mode) || {}).name || ('卡片 ' + info.mode))
+      : (LEGACY_MODES[info.mode] || '未知版式');
+    status(`${name} · ${info.clock ? `${pad(info.month)}-${pad(info.day)}` : '时间未同步'}` +
       ` · 天气 ${info.weather} 天 · 调休 ${info.rest} 条 · 倒计时${info.countdown ? '已设置' : '未设置'}` +
       ` · 一言 ${info.quotes} 条${info.quotes ? `（第 ${info.slot + 1} 条）` : ''}` +
       ` · U5 字库${info.fonts ? '已加载' : '未加载'} · 上次整刷 ${info.totalMs ? info.totalMs + ' ms' : info.busyMs + ' ms'}` +
@@ -643,7 +814,7 @@
   }
 
   async function nextQuote() {
-    if (is8250()) throw new Error('这台 8250 在此页支持月历，请选择「月历」。');
+    if (legacy8250Panel()) throw new Error('这台 8250 在此页支持月历，请选择「月历」。');
     const current = await readCard();
     if (current.mode !== 5) throw new Error('价签当前未显示每日一言，请先推送该卡片');
     if (current.quotes < 2) throw new Error('价签至少要缓存两条一言才能切换');
@@ -705,6 +876,11 @@
   restore();
   locationChanged();
   void ensureGatewayCfg();
-  ble.subscribe((state) => { link = state; updateControls(); });
+  ble.subscribe((state) => {
+    link = state;
+    updateControls();
+    void syncCaps(state);
+  });
+  applyModeOptions();
   updateForm();
 })();

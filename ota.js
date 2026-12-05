@@ -38,6 +38,11 @@
   let verifying = false;
   let ota = null;
   const LEGACY_MAX = 0x20000;
+  /* CAPS/1 for the selected tag (docs/DEVICE_CAPS_PLAN.md §3/§6). `limits.slot` is the firmware
+   * slot: 0 means this image cannot take a firmware at all and the upload has to say so, not guess
+   * 128 KiB. `limits.slot > 0` is the package ceiling. */
+  let capsHandle = null;
+  let capsAddr = '';
   /* 这台标签说哪套传输。null = 还没问过（每次下发/读状态前问一次 0x2E）：
    *   'obj'     统一对象协议（0x20 kind/len/crc/seq + 0x21 带偏移 + 0x22 sha/sig）—— 2026-12-04 之后
    *             四个镜像都是这一套，HELLO 答 6 B；8250 的 R 答 2 B 的 AE 01，也是这一套
@@ -90,7 +95,16 @@
     // 2.1.6 删掉 blob 之后这里把 null 也当 legacy，于是 180 KiB 的镜像（8359 业务 164,840 B）
     // 在选包那一刻就被判"超过 131,072 B"而拒绝，而上传前才做的 0x2E 探测永远没机会跑。
     if (protocol === 'legacy') return LEGACY_MAX;   // the 13-byte protocol's own ceiling
-    return null;                                     // obj 或未知：由价签在 0x20 处判（A0 09 = 太大）
+    // CAPS 的 limits.slot 就是这台设备的固件槽上限（§3.2），0 = 它不收固件（另走救援镜像）。
+    const slot = capsHandle ? Number(capsHandle.limits.slot) : NaN;
+    if (Number.isFinite(slot) && slot > 0) return slot;
+    return null;                                     // 未知：由价签在 0x20 处判（A0 09 = 太大）
+  }
+
+  /* limits.slot === 0：这张镜像不能收固件。§3.3 明说 0 = 不支持，§6 要求页签直接说
+   * "要经救援镜像升级"并隐藏上传 —— 不再有"未知协议就当 128 KiB"那种死锁。 */
+  function slotUnsupported() {
+    return !!capsHandle && Number(capsHandle.limits.slot) === 0;
   }
 
 
@@ -133,12 +147,15 @@
     const isConnected = connected();
     const hasDevice = !!link?.hasDevice;
     const blocked = !!link?.busy || uploading;
+    const noSlot = slotUnsupported();
     $('otaRead').disabled = !hasDevice || blocked;
     $('otaSelftest').disabled = !hasDevice || blocked;
     $('otaAbort').disabled = !hasDevice || blocked;
     $('otaVerify').disabled = !pkg || uploading || verifying;
     $('otaUpload').disabled = !hasDevice || !pkg?.verified || blocked || acceptable() === false ||
-      legacyOverflow() || slotOverflow();
+      legacyOverflow() || slotOverflow() || noSlot;
+    // §6：limits.slot == 0 就没有“上传”这个动作可做，按钮不该在那儿引诱人点。
+    $('otaUpload').hidden = noSlot;
     const label = link?.name || '';
     $('otaLinkBadge').textContent = !hasDevice ? '未连接' : label + (isConnected ? ' · 传输中' : ' · 未连接');
     $('otaLinkBadge').classList.toggle('ble-connected', isConnected);
@@ -146,20 +163,22 @@
     // 能不能连价签由传输层回答（直连版看 HTTPS + Web Bluetooth，网关版恒可用），
     // 这里只负责把原因显示出来。
     const blockedBy = ble.unavailableReason ? ble.unavailableReason() : null;
-    const hint = blockedBy
-      ? blockedBy
-      : !hasDevice
-        ? '先在右上角选价签；读状态和下发时临时连接、结束断开。'
-        : !pkg
-          ? '选择 .eslfw 固件包，页面先在本地验签。'
-          : pkg.verified
-            ? (legacyOverflow()
-              ? '这个包 ' + pkg.len.toLocaleString() + ' B，旧协议（0x20 帧）最多 128 KiB；换 180 KiB 契约标签走 blob 通道。'
-              : slotOverflow()
-                ? '镜像 ' + pkg.len.toLocaleString() + ' B 超过这台标签的槽容量 ' +
-                  capacityNow().toLocaleString() + ' B。'
-                  : '签名校验通过，可以下发；目标/版本由价签按 CAPS 在首擦前复核。')
-            : '固件包还没通过校验，不能下发。';
+    const hint = noSlot
+      ? '这台设备的 CAPS 报告 limits.slot = 0：它不收固件，必须先经它的救援镜像（R）升级，这个页面不上传。'
+      : blockedBy
+        ? blockedBy
+        : !hasDevice
+          ? '先在右上角选价签；读状态和下发时临时连接、结束断开。'
+          : !pkg
+            ? '选择 .eslfw 固件包，页面先在本地验签。'
+            : pkg.verified
+              ? (legacyOverflow()
+                ? '这个包 ' + pkg.len.toLocaleString() + ' B，旧协议（0x20 帧）最多 128 KiB；换 180 KiB 契约标签走 blob 通道。'
+                : slotOverflow()
+                  ? '镜像 ' + pkg.len.toLocaleString() + ' B 超过这台标签的槽容量 ' +
+                    capacityNow().toLocaleString() + ' B。'
+                    : '签名校验通过，可以下发；目标/版本由价签按 CAPS 在首擦前复核。')
+              : '固件包还没通过校验，不能下发。';
     $('otaSupport').hidden = !hint;
     $('otaSupport').textContent = hint;
   }
@@ -187,6 +206,11 @@
   }
 
   function capacityLine() {
+    if (capsHandle) {
+      const slot = Number(capsHandle.limits.slot);
+      if (slot === 0) return 'CAPS limits.slot = 0 · 这台镜像不收固件，要经救援镜像（R）';
+      return 'CAPS 槽 ' + slot.toLocaleString() + ' B · 对象协议';
+    }
     if (protocol === 'obj') return '统一对象协议 · 槽上限由价签在首擦前判';
     const limit = capacityNow();
     if (limit == null) return '槽容量待连接后读取';
@@ -344,6 +368,9 @@
   async function upload() {
     if (!pkg?.verified) throw new Error('固件包还没通过校验');
     if (!connected()) throw new Error('BLE 未连接');
+    if (slotUnsupported()) {
+      throw new Error('这台设备的 CAPS 报告 limits.slot = 0：它不收固件，必须先经它的救援镜像（R）升级。');
+    }
     const limit = capacityNow();
     if (limit != null && pkg.len > limit) {
       throw new Error('镜像 ' + pkg.len + ' B 超过这台标签的槽容量 ' + limit + ' B');
@@ -516,8 +543,31 @@
 
   let protoKey = null;   // the tag the protocol probe belongs to
   let lastTagKey = '';
+
+  /* CAPS/1 for the selected tag (§3/§6): the slot ceiling, and whether this image takes firmware at
+   * all. Shared with the image/cards tabs through INK_CAPS's per-address cache. */
+  async function syncCaps(state) {
+    const addr = state && state.hasDevice ? state.tagKey || '' : '';
+    if (!addr) {
+      capsAddr = '';
+      capsHandle = null;
+      renderPkg();
+      sync();
+      return;
+    }
+    if (addr === capsAddr) return;
+    capsAddr = addr;
+    capsHandle = null;
+    const handle = window.INK_CAPS ? await window.INK_CAPS.for(addr).catch(() => null) : null;
+    if (addr !== capsAddr) return;
+    capsHandle = handle;
+    renderPkg();
+    sync();
+  }
+
   ble.subscribe((state) => {
     link = state;
+    void syncCaps(state);
     // 槽容量属于某一枚标签：换了标签就清掉，不能把上一台的 180 KiB 当成这一台的。
     // One wire format per link: a different tag means the 0x2E probe runs again.
     if ((state.tagKey || '') !== protoKey) {
