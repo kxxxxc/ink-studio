@@ -16,9 +16,14 @@
   let capsHandle = null;
   let capsAddr = '';
   const settingsIds = ['cardMode', 'cardWeek', 'cardLat', 'cardLon', 'cardCity',
-    'cardCdTitle', 'cardCdDate', 'cardCdBody', 'cardQuoteRows'];
+    'cardCdTitle', 'cardCdDate', 'cardCdBody', 'cardQuoteRows', 'cardQuoteFixedRows',
+    'cardQuoteKind', 'cardQuoteFont16'];
   const settingsKey = 'ink-studio-cards';
   const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  /* CAPS 的 family —— 8250 报 quote-asset（固定文案，先推资产包再 0x32 显示）；
+   * 8359 报 quote 是随机一言，走原来的 0x51/0x52/0x53 路径，一行都不改。页面按 family 分流。 */
+  const ASSET_QUOTE_FAMILY = 'quote-asset';
   const weatherNames = ['晴', '多云', '阴', '小雨', '中雨', '大雨', '雷阵雨', '小雪',
     '中雪', '大雪', '雨夹雪', '雾', '霾', '沙尘', '大风', '未知'];
   const weatherCodes = {0:0, 1:0, 2:1, 3:2, 45:11, 48:11, 51:3, 53:3, 55:4,
@@ -39,11 +44,16 @@
   const le16 = (v) => [v & 255, (v >>> 8) & 255];
   const cardMode = () => Number($('cardMode').value);
   const legacyWeatherMode = (mode) => mode === 2 || mode === 3;
+  // CAPS 里的卡：8250 0.8.3 起一言也在 cards[]（family quote-asset），老固件的 assetCards[] 仍兼容。
+  // 两者都进版式下拉，但 family 决定推送走 objPush kind 3 还是常规路径。
+  function allCards() {
+    return capsHandle ? capsHandle.cards.concat(capsHandle.assetCards || []) : [];
+  }
   // The card the device says this id is (CAPS), or null on a legacy image.
   function currentCard() {
     if (!capsHandle) return null;
     const id = cardMode();
-    return capsHandle.cards.find((card) => card.id === id) || null;
+    return allCards().find((card) => card.id === id) || null;
   }
   function currentFields() {
     const card = currentCard();
@@ -111,7 +121,7 @@
     // "Not supported yet" is NOT a reason to disable the button before a session: the geometry is
     // only known after connecting, and the check that matters runs inside pushCard(). The one
     // exception is a device that reports no cards at all - there is nothing to push.
-    const noCards = !!capsHandle && capsHandle.cards.length === 0;
+    const noCards = !!capsHandle && allCards().length === 0;
     const unsupportedMode = !capsHandle && calendar8250 && cardMode() !== 1;
     const label = link.name || '';
     $('cardFields').disabled = blocked;
@@ -127,8 +137,8 @@
     else if (!hasDevice) hint = '请先在右上角选择价签；空闲时不会连接。';
     else if (wrong) hint = '当前价签不支持此页的本机卡片：' + panelLabel(link.panel) + '。';
     else if (link.transferPlane) hint = '价签正在接收图片，请先完成或中止传图。';
-    else if (capsHandle && !capsHandle.cards.length) {
-      hint = '这台设备的 CAPS 里没有卡片（' + (capsHandle.role === 'rescue' ? '救援镜像只做固件升级' : '这张镜像不画卡') + '）。';
+    else if (capsHandle && !allCards().length) {
+      hint = '这台设备的 CAPS 里没有卡片或资产能力（' + (capsHandle.role === 'rescue' ? '救援镜像只做固件升级' : '这张镜像不画卡') + '）。';
     } else if (unsupportedMode) hint = '这台 8250 在此页支持月历，请选择「月历」。';
     else if (calendar8250) hint = '同步本机日期后显示当月，周日为每周起始。';
     else if (capsHandle && card) {
@@ -162,10 +172,10 @@
     const select = $('cardMode');
     if (!select) return;
     const wanted = select.value || '1';
-    if (capsHandle && capsHandle.cards.length) {
-      select.replaceChildren(...capsHandle.cards.map((card) => new Option(card.name, String(card.id))));
-      select.value = capsHandle.cards.some((card) => String(card.id) === wanted)
-        ? wanted : String(capsHandle.cards[0].id);
+    const cards = allCards();
+    if (capsHandle && cards.length) {
+      select.replaceChildren(...cards.map((card) => new Option(card.name, String(card.id))));
+      select.value = cards.some((card) => String(card.id) === wanted) ? wanted : String(cards[0].id);
       select.disabled = false;   // 可以选卡，但只能选设备列出来的那几张
     } else if (capsHandle) {
       // 设备自报"没有卡片"（救援镜像，§4 的 cards 为空）：给一个空选择器和一句说明，不是一张
@@ -207,6 +217,58 @@
     });
   }
 
+  function fixedQuoteRows() {
+    return $('cardQuoteFixedRows').value.split(/\r?\n/).map((raw) => raw.trim()).filter(Boolean).map((line) => {
+      const divider = line.lastIndexOf('|');
+      return divider < 0 ? [line, ''] : [line.slice(0, divider).trim(), line.slice(divider + 1).trim()];
+    });
+  }
+
+  /* 固定文案一言只在 CAPS 声明了 quote-asset 时可用（8250）。随机一言照旧走 quote（8359）那套，
+   * 两者靠 family 区分，不看机型。下拉里两个 id 都能选，所以这里要按当前卡强制切换到对应面板。 */
+  const fixedQuote = () => !!(currentCard() && currentCard().family === ASSET_QUOTE_FAMILY);
+
+  function quoteBudget(rows, font16) {
+    const Q = window.QUOTEPACK;
+    if (!Q || !window.QUOTEPACK_BASE_B64) return null;
+    try {
+      const base = Uint8Array.from(atob(window.QUOTEPACK_BASE_B64), (c) => c.charCodeAt(0));
+      const cps = Q.codepoints(rows);
+      const cell24 = ((24 + 7) >> 3) * 24;
+      const per24 = cell24 + 2;
+      const per16 = ((16 + 7) >> 3) * 16 + 2;
+      const text = rows.map((r) => r.source ? `${r.body}|${r.source}` : r.body).join('\n');
+      const bytes = Q.parse(base).total + (font16 ? per16 : 0) * cps.length + per24 * cps.length
+        + encoder.encode(text).length + 1 + encoder.encode('FW=0.8.1\nN=0\n').length + 1 + 3;
+      return { bytes, chars: cps.length, limit: Q.MAX_BYTES };
+    } catch { return null; }
+  }
+
+  function updateQuoteForm(card) {
+    const isFixed = !!(card && card.family === ASSET_QUOTE_FAMILY);
+    const rows = isFixed ? fixedQuoteRows() : quoteRows();
+    const size = rows.reduce((n, [body, source]) => n + 2 + encoder.encode(body + source).length, 6);
+    $('cardQuoteKind').value = isFixed ? 'fixed' : 'random';
+    $('cardQuoteKind').disabled = true;   // 能力由 CAPS 决定，用户不改；下拉里选哪个卡就走哪条路
+    $('cardQuoteRandom').hidden = isFixed;
+    $('cardQuoteFixed').hidden = !isFixed;
+    $('cardQuoteKindHint').hidden = false;
+    $('cardQuoteKindHint').textContent = isFixed
+      ? '这台价签的 CAPS 声明了 quote-asset：文案与字模打成 RPK1 资产包，经 kind 3 推送，随后自动选卡刷屏。'
+      : '这台价签走的是随机一言：价签自己轮播已缓存的文案，本页只更新文案数据。';
+    $('cardQuoteNote').textContent = isFixed
+      ? `${rows.length} 条 · 每条正文 ≤223 B、出处 ≤39 B（容量见下方资产预算）`
+      : `已用 ${(size / 1024).toFixed(1)} KB / 16 KB · ${rows.length} 条 · 每条正文 ≤223 B、出处 ≤39 B`;
+    if (isFixed) {
+      const b = quoteBudget(rows, $('cardQuoteFont16').checked);
+      $('cardQuoteAssetNote').textContent = b
+        ? `去重 ${b.chars} 字 · 预估资产包 ${(b.bytes / 1024).toFixed(1)} KB / ${(b.limit / 1024).toFixed(0)} KB` +
+          `（余 ${((b.limit - b.bytes) / 1024).toFixed(1)} KB）`
+        : '资产预算不可用：请确认 quotepack.js / quotepack-base.js 已加载。';
+      $('cardQuoteAssetNote').classList.toggle('warn-text', !!b && b.bytes > b.limit);
+    }
+  }
+
   function updateForm() {
     const fields = currentFields();
     const card = currentCard();
@@ -229,12 +291,7 @@
       const metrics = ['cardCdTitle', 'cardCdBody'].map((id) => encoder.encode($(id).value.trim()).length);
       $('cardCdNote').textContent = `${days}标题 ${metrics[0]}/47 B · 正文 ${metrics[1]}/119 B`;
     }
-    if (fields.includes('quote')) {
-      const rows = quoteRows();
-      const size = rows.reduce((n, [body, source]) => n + 2 + encoder.encode(body + source).length, 6);
-      $('cardQuoteNote').textContent =
-      `已用 ${(size / 1024).toFixed(1)} KB / 16 KB · ${rows.length} 条 · 每条正文 ≤223 B、出处 ≤39 B`;
-    }
+    if (fields.includes('quote')) updateQuoteForm(card);
     updateControls();
   }
 
@@ -623,6 +680,87 @@
     if (got !== blob.length || p[4] !== count) throw new Error('一言回读的长度或条数不符');
   }
 
+  /* 固定文案一言：网页统计用字 -> canvas 栅格化成 24/16 px -> 重打完整 RPK1 -> kind 3 一次推送。
+   * 推送完成后发 0x32 <cardMode> 选卡刷屏：8250 已有 DISP_QUOTE 渲染器（固件 0.8.3 起）。
+   * 字库和文案同包同提交，不会出现"字到了文案没到"的中间态。 */
+  async function pushAssetQuote(rows) {
+    const Q = window.QUOTEPACK;
+    const core = window.OTA_CORE;
+    const fonts = window.INK_FONTS;
+    if (!Q || !core || !fonts || !window.QUOTEPACK_BASE_B64) {
+      throw new Error('缺少 quotepack.js / ota-core.js / fonts.js 或基础资产包，无法生成一言资产');
+    }
+    if (!rows.length) throw new Error('请先填写固定文案的一言');
+    const cps = Q.codepoints(rows);
+    if (!cps.length) throw new Error('文案里没有可打包的字符');
+
+    const family = fonts.currentFamily() || 'Microsoft YaHei';
+    const threshold = 150;
+    const raster = fonts.makeRaster(family, threshold, false);
+    const font16 = $('cardQuoteFont16').checked;
+    const sizes = [[24, Q.ID_FONT24]];
+    if (font16) sizes.push([16, Q.ID_FONT16]);
+
+    const glyphSets = new Map(sizes.map(([px]) => [px, []]));
+    let done = 0;
+    for (const [px] of sizes) {
+      const stride = (px + 7) >> 3;
+      const cell = stride * px;
+      const { px: chosen, baseline } = raster.choosePx(cps, px, px);
+      for (const cp of cps) {
+        const g = raster.packGlyph(cp, chosen, px, px, baseline);
+        if (g.bits.length === cell) glyphSets.get(px).push({ cp, bits: g.bits });
+        if (++done % 64 === 0) {
+          status(`正在栅格化用字 ${done}/${cps.length * sizes.length}…`);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      }
+    }
+
+    status('正在打包 RPK1 资产…');
+    const base = Uint8Array.from(atob(window.QUOTEPACK_BASE_B64), (c) => c.charCodeAt(0));
+    const fw = (capsHandle && capsHandle.fw) || '';
+    const built = Q.build(base, {
+      rows, fw, font16,
+      glyphs24: glyphSets.get(24),
+      glyphs16: font16 ? glyphSets.get(16) : [],
+    });
+    Q.verify(built.body);
+    const cap = capsHandle ? capsHandle.limits.asset : 0;
+    if (cap && built.bytes > cap) {
+      throw new Error(`资产包 ${built.bytes} B 超过价签上限 ${cap} B`);
+    }
+    const crc = Q.crc32(built.body);
+    const pkg = {
+      body: built.body, len: built.bytes, crc,
+      seq: 1, sha: new Uint8Array(32), sig: new Uint8Array(64), keyId: 0,
+    };
+    status(`正在推送资产包 ${(built.bytes / 1024).toFixed(1)} KB（${built.chars} 字）…`);
+    const result = await core.objPush(ble, pkg, {
+      kind: 3,
+      meta: core.objId(3, built.bytes, crc),
+      endPayload: false,                      // kind 3 收尾是裸 0x22
+      beginTimeoutMs: 30000,                  // 8250 的面板启动窗口
+      abortFirst: true,
+      stage: (s) => status(`资产包推送：${s}…`),
+      progress: (got, total) => {
+        if (got !== total) status(`资产包推送 ${(got / 1024).toFixed(1)} / ${(total / 1024).toFixed(1)} KB…`);
+      },
+    });
+    status(`固定文案一言资产已推送：${rows.length} 条 / ${built.chars} 字 / ` +
+      `${(built.bytes / 1024).toFixed(1)} KB${result.blocks ? `（${result.blocks} 块）` : ''}。`, 'good');
+
+    // 8250 的选卡即刷：0x32 6（DISP_QUOTE）让固件从刚落的 RPK1 里画一言卡。发完等一帧整刷（约 25 s）。
+    // id 取当前卡的 CAPS 值，不写死 6 - 将来 id 变了只需改固件 CAPS。
+    const showId = cardMode();
+    const ack = await ble.command([0x32, showId], (p) => p[0] === 0xb2 && p.length >= 2, 8000, '显示一言卡（0x32）');
+    if (ack[1]) throw new Error(`价签拒绝显示一言卡（状态 ${ack[1]}）；资产已落盘，可稍后重试选卡。`);
+    status('一言卡已受理，正在整刷（约 25 秒，期间蓝牙可能断开）…', 'warn');
+    await new Promise((resolve) => setTimeout(resolve, 30000));
+    status(`固定文案一言已上屏：${rows.length} 条 / ${built.chars} 字 / ` +
+      `${(built.bytes / 1024).toFixed(1)} KB。价签按日期每天轮播一条。`, 'good');
+  }
+
   async function refreshCard(summary, op = 0x45) {
     const startedAt = Date.now();
     status(summary + ' 正在请求刷屏…');
@@ -686,6 +824,11 @@
         ? '先选一张卡片'
         : '这台设备的 CAPS 里没有卡片（' +
           (capsHandle.role === 'rescue' ? '救援镜像只做固件升级' : '这张镜像不画卡') + '），没有可推送的内容。');
+    }
+    const card = currentCard();
+    if (card && card.family === ASSET_QUOTE_FAMILY) {
+      // CAPS 明确的资产包能力：和 8359 的随机一言是两条完全不同的路径，也不需要刷屏。
+      return pushAssetQuote(fixedQuoteRows());
     }
     const p = pushProfile();
     if (p.legacy8250) {
@@ -790,6 +933,13 @@
   }
 
   async function showCardStatus() {
+    const shown = currentCard();
+    if (shown && shown.family === ASSET_QUOTE_FAMILY) {
+      // 资产包能力没有可显示卡，0x46 读的 disp 不会是它；别用卡片状态误导用户。
+      status('固定文案一言是资产包能力：资产推送后由 RPK1 携带，价签这一版不显示该卡。' +
+        '再次推送可更新文案与字模。', 'good');
+      return;
+    }
     if (legacy8250Panel()) {
       const p = await request8250([0x33], 23, '读取月历状态');
       status(`价签时间 ${(p[2] | (p[3] << 8))}-${pad(p[4])}-${pad(p[5])} ${pad(p[6])}:${pad(p[7])}:${pad(p[8])}` +
@@ -847,6 +997,12 @@
   $('cardQuoteFetch').addEventListener('click', () => inputTask(fetchQuotes, 'cardQuoteStatus'));
   $('cardQuoteDemo').addEventListener('click', () => {
     $('cardQuoteRows').value = demoQuotes.join('\n');
+    $('cardQuoteStatus').textContent = '';
+    updateForm();
+    persist();
+  });
+  $('cardQuoteFixedDemo').addEventListener('click', () => {
+    $('cardQuoteFixedRows').value = demoQuotes.join('\n');
     $('cardQuoteStatus').textContent = '';
     updateForm();
     persist();

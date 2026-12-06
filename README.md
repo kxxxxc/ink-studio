@@ -18,7 +18,7 @@
 
 | 层 | 文件 | 谁维护 |
 |---|---|---|
-| 公共 | `core.js` `panels.js` `app.js` `cards.js` `ota-core.js` `ota.js` `fontpack.js` `fonts.js` `tabs.js` `bwr.css` | 这里，**两边同时生效** |
+| 公共 | `core.js` `panels.js` `app.js` `cards.js` `ota-core.js` `ota.js` `fontpack.js` `fonts.js` `quotepack.js` `quotepack-base.js` `tabs.js` `bwr.css` | 这里，**两边同时生效** |
 | 外壳 | `index.html` | 这里，prism-ble 的 `studio.html` 由它生成 |
 | 传输 | `ble-transfer.js`（直连 GATT） | 这里；网关那份在 `prism-ble/main/web/c3/c3-transfer.js` |
 
@@ -210,9 +210,15 @@ Gitee 只作为源码仓库。GitHub Actions 工作流 `.github/workflows/ink-st
 
 如果更希望“Gitee 主动推 GitHub”，Gitee 仓库设置里有「仓库镜像管理 → Push 方向镜像」，它按整仓镜像，适合再建一个完整镜像仓库；本 Pages 仓库只放站点文件，因此这里采用定时拉取 `tools/bwr-studio` 的方式。
 
-部署文件共 13 个：
+部署文件共 15 个：
 
-`index.html`、`bwr.css`、`core.js`、`panels.js`、`app.js`、`ble-transfer.js`、`cards.js`、`ota-core.js`、`ota.js`、`fontpack.js`、`fonts.js`、`tabs.js`、`.nojekyll`。
+`index.html`、`bwr.css`、`core.js`、`panels.js`、`app.js`、`ble-transfer.js`、`cards.js`、`ota-core.js`、`ota.js`、`fontpack.js`、`fonts.js`、`quotepack.js`、`quotepack-base.js`、`tabs.js`、`.nojekyll`。
+
+### 固定文案一言（8250）
+
+8250 的 CAPS 在 `assetCards` 里声明 `family:"quote-asset"`，和 8359 的随机一言 `family:"quote"` 区分开，页面按 family 分流、不按机型猜。选到这张卡时页面只显示固定文案输入：统计去重码点 → 用字体页选中的字体经 canvas 栅格化成 24/16 px 字模 → 把基础 RPK1（月历字模、天气图标）连同字模和文案重打成完整包 → `objPush(kind 3)` 一次推送。这一步**不刷屏、不发 0x32**：这一版 8250 还没有一言渲染器，只把资产落到 flash。资产包体积实时显示，超过 CAPS 的 `limits.asset` 会拒绝推送。
+
+基础 RPK1 以 base64 内嵌在 `quotepack-base.js`（离线版和网关版共用）。重新构建 `build/res-8250.rpk` 后必须跑 `py tools/bwr-studio/make_quotepack_base.py` 同步，否则页面会拿旧字模重打包。单元测试：`node tools/bwr-studio/test-quotepack.js`。
 
 手动复制部署时保留这些文件即可；`README.md`、`preview.png`、`start.cmd` 不参与站点运行。
 
@@ -224,6 +230,7 @@ Gitee 只作为源码仓库。GitHub Actions 工作流 `.github/workflows/ink-st
 node tools/bwr-studio/test-core.js       # 图像算法
 node tools/bwr-studio/test-fonts.js      # FNT1 编解码、GB2312 字表、四档预设、0x47 帧、U5 地址防漂移
 node tools/bwr-studio/test-fonts-browser.js   # 真跑一遍浏览器：页签形状 + 预览 + 生成 → 回传字节 → 再校验
+node tools/bwr-studio/test-quotepack.js  # 8250 固定文案一言：RPK1 重打包 + CAPS assetCards 解析
 ```
 
 `test-fonts.js` 20 项、`test-core.js` 21 项。`test-fonts-browser.js` 找不到 Chrome 就打印 SKIP，

@@ -424,12 +424,33 @@
         <p class="hint" id="cardCdNote"></p>
       </div>
       <div class="card-fields" id="cardQuotes" hidden>
-        <label>每天一条，最多 255 条、整包 16 KB。每行填「正文 | 出处」，「追加 7 条一言」是加在列表末尾，不会覆盖已经写好的。
-          <textarea id="cardQuoteRows" rows="6" placeholder="海内存知己，天涯若比邻。 | 王勃"></textarea>
+        <label>一言方式
+          <select id="cardQuoteKind">
+            <option value="random">随机一言（价签自己轮播，8359）</option>
+            <option value="fixed">固定文案（网页生成资产包，8250）</option>
+          </select>
         </label>
-        <div class="ble-actions">
-          <button class="btn ghost" id="cardQuoteDemo" type="button">填入示例</button>
-          <button class="btn ghost" id="cardQuoteFetch" type="button">追加 7 条一言</button>
+        <p class="hint" id="cardQuoteKindHint" hidden></p>
+        <div id="cardQuoteRandom">
+          <label>每天一条，最多 255 条、整包 16 KB。每行填「正文 | 出处」，「追加 7 条一言」是加在列表末尾，不会覆盖已经写好的。
+            <textarea id="cardQuoteRows" rows="6" placeholder="海内存知己，天涯若比邻。 | 王勃"></textarea>
+          </label>
+          <div class="ble-actions">
+            <button class="btn ghost" id="cardQuoteDemo" type="button">填入示例</button>
+            <button class="btn ghost" id="cardQuoteFetch" type="button">追加 7 条一言</button>
+          </div>
+        </div>
+        <div id="cardQuoteFixed" hidden>
+          <label>每行一条「正文 | 出处」；网页统计用字、生成字模和文案资产包，随资产一起推送。价签暂时不显示这张卡。
+            <textarea id="cardQuoteFixedRows" rows="6" placeholder="海内存知己，天涯若比邻。 | 王勃"></textarea>
+          </label>
+          <div class="ble-actions">
+            <button class="btn ghost" id="cardQuoteFixedDemo" type="button">填入示例</button>
+            <label style="display:inline-flex;align-items:center;gap:.4em">
+              <input type="checkbox" id="cardQuoteFont16" checked> 同时生成 16 px 小字字模
+            </label>
+          </div>
+          <p class="hint" id="cardQuoteAssetNote"></p>
         </div>
         <p class="hint" id="cardQuoteNote"></p>
         <p class="hint" id="cardQuoteStatus" role="status"></p>
@@ -593,6 +614,8 @@
 <script src="ota.js?v=2"></script>
 <script src="fontpack.js?v=2"></script>
 <script src="fonts.js?v=3"></script>
+<script src="quotepack.js"></script>
+<script src="quotepack-base.js"></script>
 <script src="tabs.js?v=2"></script>
 </body>
 </html>
