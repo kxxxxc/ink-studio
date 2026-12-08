@@ -228,19 +228,37 @@
    * 两者靠 family 区分，不看机型。下拉里两个 id 都能选，所以这里要按当前卡强制切换到对应面板。 */
   const fixedQuote = () => !!(currentCard() && currentCard().family === ASSET_QUOTE_FAMILY);
 
+  /* 一言字模的尺寸跟着卡面走，不看型号：CAPS 的 panel 是 250x122（2.13"）时用 19 px 正文 / 14 px 标题，
+   * 400x300（4.2"）时用 24/16 px。固件按包里的 cell 宽排版，所以两份包共用一套 id（10=正文、11=标题/出处）。
+   * 2.13 的 14 px 面不能关：标题「每日一言」就画在它上面，关掉它标题只能退回构建期字库。 */
+  function quoteFaces() {
+    const panel = capsHandle && capsHandle.panel;
+    if (panel && panel.w === 250 && panel.h === 122) return [[19, 19], [14, 14]];
+    const faces = [[24, 24]];
+    if ($('cardQuoteFont16').checked) faces.push([16, 16]);
+    return faces;
+  }
+
   function quoteBudget(rows, font16) {
     const Q = window.QUOTEPACK;
-    if (!Q || !window.QUOTEPACK_BASE_B64) return null;
+    if (!Q) return null;
+    // Firmware R0.4.0 advertises a 64 KiB quote region (kind 4). Without it we fall back to the old whole-pack
+    // path (kind 3), which has to fit beside the build-time entries in the 88 KiB pack.
+    const quoteCap = capsHandle && capsHandle.limits ? (capsHandle.limits.quote || 0) : 0;
+    const useQuote = quoteCap > 0;
+    if (!useQuote && !window.QUOTEPACK_BASE_B64) return null;
     try {
-      const base = Uint8Array.from(atob(window.QUOTEPACK_BASE_B64), (c) => c.charCodeAt(0));
-      const cps = Q.codepoints(rows);
-      const cell24 = ((24 + 7) >> 3) * 24;
-      const per24 = cell24 + 2;
-      const per16 = ((16 + 7) >> 3) * 16 + 2;
+      const base = useQuote ? 0 : Q.parse(Uint8Array.from(atob(window.QUOTEPACK_BASE_B64),
+        (c) => c.charCodeAt(0))).total;
+      const cps = Q.quoteChars(rows);
+      const faces = quoteFaces();
+      const per = faces.reduce((n, [px]) => n + ((px + 7) >> 3) * px + 2, 0);
       const text = rows.map((r) => r.source ? `${r.body}|${r.source}` : r.body).join('\n');
-      const bytes = Q.parse(base).total + (font16 ? per16 : 0) * cps.length + per24 * cps.length
-        + encoder.encode(text).length + 1 + encoder.encode('FW=0.8.1\nN=0\n').length + 1 + 3;
-      return { bytes, chars: cps.length, limit: Q.MAX_BYTES };
+      // A quote-only pack still carries its 40-byte header and a 24-byte directory row per entry (faces + 12/13).
+      const own = useQuote ? Q.HEADER + (2 + faces.length) * Q.ENTRY + 3 : 0;
+      const bytes = base + own + per * cps.length
+        + encoder.encode(text).length + 1 + encoder.encode('FW=0.8.1\nN=0\n').length + 1;
+      return { bytes, chars: cps.length, limit: useQuote ? Q.MAX_QUOTE_BYTES : Q.MAX_BYTES };
     } catch { return null; }
   }
 
@@ -254,7 +272,7 @@
     $('cardQuoteFixed').hidden = !isFixed;
     $('cardQuoteKindHint').hidden = false;
     $('cardQuoteKindHint').textContent = isFixed
-      ? '这台价签的 CAPS 声明了 quote-asset：文案与字模打成 RPK1 资产包，经 kind 3 推送，随后自动选卡刷屏。'
+      ? '这台价签的 CAPS 声明了 quote-asset：文案与字模打成 RPK1（kind 4，落 64 KiB 一言区），随后自动选卡刷屏。'
       : '这台价签走的是随机一言：价签自己轮播已缓存的文案，本页只更新文案数据。';
     $('cardQuoteNote').textContent = isFixed
       ? `${rows.length} 条 · 每条正文 ≤223 B、出处 ≤39 B（容量见下方资产预算）`
@@ -680,26 +698,27 @@
     if (got !== blob.length || p[4] !== count) throw new Error('一言回读的长度或条数不符');
   }
 
-  /* 固定文案一言：网页统计用字 -> canvas 栅格化成 24/16 px -> 重打完整 RPK1 -> kind 3 一次推送。
-   * 推送完成后发 0x32 <cardMode> 选卡刷屏：8250 已有 DISP_QUOTE 渲染器（固件 0.8.3 起）。
-   * 字库和文案同包同提交，不会出现"字到了文案没到"的中间态。 */
+  /* 固定文案一言：网页统计用字 -> canvas 栅格化成 24/16 px -> 打 RPK1 -> kind 4 推到 64 KiB 一言区
+   * （R0.4.0；旧固件没有 limits.quote，退回 kind 3 整包替换 88 KiB 资产区）。推送完成后发
+   * 0x32 <cardMode> 选卡刷屏：8250 已有 DISP_QUOTE 渲染器（0.8.3 起）。字库和文案同包同提交，
+   * 且新固件下这一包落在 0x66000，永远碰不到构建期字模/图标。 */
   async function pushAssetQuote(rows) {
     const Q = window.QUOTEPACK;
     const core = window.OTA_CORE;
     const fonts = window.INK_FONTS;
-    if (!Q || !core || !fonts || !window.QUOTEPACK_BASE_B64) {
+    const quoteCap = capsHandle && capsHandle.limits ? (capsHandle.limits.quote || 0) : 0;
+    const useQuote = quoteCap > 0;
+    if (!Q || !core || !fonts || (!useQuote && !window.QUOTEPACK_BASE_B64)) {
       throw new Error('缺少 quotepack.js / ota-core.js / fonts.js 或基础资产包，无法生成一言资产');
     }
     if (!rows.length) throw new Error('请先填写固定文案的一言');
-    const cps = Q.codepoints(rows);
+    const cps = Q.quoteChars(rows);
     if (!cps.length) throw new Error('文案里没有可打包的字符');
 
     const family = fonts.currentFamily() || 'Microsoft YaHei';
     const threshold = 150;
     const raster = fonts.makeRaster(family, threshold, false);
-    const font16 = $('cardQuoteFont16').checked;
-    const sizes = [[24, Q.ID_FONT24]];
-    if (font16) sizes.push([16, Q.ID_FONT16]);
+    const sizes = quoteFaces();
 
     const glyphSets = new Map(sizes.map(([px]) => [px, []]));
     let done = 0;
@@ -718,15 +737,25 @@
     }
 
     status('正在打包 RPK1 资产…');
-    const base = Uint8Array.from(atob(window.QUOTEPACK_BASE_B64), (c) => c.charCodeAt(0));
     const fw = (capsHandle && capsHandle.fw) || '';
-    const built = Q.build(base, {
-      rows, fw, font16,
-      glyphs24: glyphSets.get(24),
-      glyphs16: font16 ? glyphSets.get(16) : [],
-    });
+    const kind = useQuote ? 4 : 3;
+    let built;
+    if (useQuote) {
+      // Faces carry their own id and cell: 10 = body, 11 = title/source, whatever the size this panel needs.
+      built = Q.buildQuote({
+        rows, fw,
+        faces: sizes.map(([px], i) => ({ id: i === 0 ? Q.ID_FONT24 : Q.ID_FONT16, w: px, h: px, glyphs: glyphSets.get(px) })),
+      });
+    } else {
+      const font16 = sizes.length > 1;
+      built = Q.build(Uint8Array.from(atob(window.QUOTEPACK_BASE_B64), (c) => c.charCodeAt(0)), {
+        rows, fw, font16,
+        glyphs24: glyphSets.get(24) || [],
+        glyphs16: font16 ? glyphSets.get(16) : [],
+      });
+    }
     Q.verify(built.body);
-    const cap = capsHandle ? capsHandle.limits.asset : 0;
+    const cap = quoteCap || (capsHandle ? capsHandle.limits.asset : 0);
     if (cap && built.bytes > cap) {
       throw new Error(`资产包 ${built.bytes} B 超过价签上限 ${cap} B`);
     }
@@ -735,12 +764,12 @@
       body: built.body, len: built.bytes, crc,
       seq: 1, sha: new Uint8Array(32), sig: new Uint8Array(64), keyId: 0,
     };
-    status(`正在推送资产包 ${(built.bytes / 1024).toFixed(1)} KB（${built.chars} 字）…`);
+    status(`正在推送${useQuote ? '一言资产' : '资产包'} ${(built.bytes / 1024).toFixed(1)} KB（${built.chars} 字）…`);
     const result = await core.objPush(ble, pkg, {
-      kind: 3,
-      meta: core.objId(3, built.bytes, crc),
-      endPayload: false,                      // kind 3 收尾是裸 0x22
-      beginTimeoutMs: 30000,                  // 8250 的面板启动窗口
+      kind,
+      meta: core.objId(kind, built.bytes, crc),
+      endPayload: false,                      // kind 3/4 收尾是裸 0x22
+      beginTimeoutMs: 30000,                  // 8250 的擦除 + 面板启动窗口
       abortFirst: true,
       stage: (s) => status(`资产包推送：${s}…`),
       progress: (got, total) => {

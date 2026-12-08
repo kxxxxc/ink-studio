@@ -89,7 +89,7 @@
     brushCursor: null, shiftDown: false,   // 画笔圆圈光标 / Shift 直线
     renderMs: 0,
     palette: B.makePalette(PANELS.modes.bwr.colors),
-    encoding: 'gateway',
+    encoding: 'ink',
     invertBW: false, invertRed: false,
   };
 
@@ -1285,7 +1285,8 @@
     $('crcAll').textContent = '0x' + hex4(p.crcAll) + ' (' + p.crcAll + ')';
     $('byteCount').textContent = p.bytes + ' B';
     $('planeBadge').textContent = !p.plane1 ? PANELS.modes[state.colorMode].label :
-      state.encoding === 'gateway' ? '网关双平面' : '驱动双平面';
+      state.encoding === 'ink' ? '标签双平面 1=黑'
+        : state.encoding === 'gateway' ? '网关双平面 1=白' : '驱动双平面 1=非黑';
     updateStatus();
   }
 
@@ -2560,6 +2561,13 @@
     const h = clamp(Math.round(Number(spec.h)) || 0, 8, 1024);
     if (w < 8 || h < 8) return false;
     const mode = deviceColorMode(spec);
+    // The device states its wire polarity (panel.pack); follow it instead of asking the user to pick a mode.
+    // "ink" = 1 is black (IMAGE/1), "paper" = 1 is white. Firmware that predates the field keeps the default.
+    if (spec.pack && spec.pack.bw) {
+      const bw = spec.pack.bw;
+      if (bw === 'ink') state.encoding = 'ink';
+      else if (bw === 'paper') state.encoding = 'gateway';
+    }
     applyPanelSize(w, h, 'device', mode);
     const select = $('panelSelect');
     if (select) {
@@ -2575,6 +2583,8 @@
     $('sizeCustom').hidden = true;
     $('customW').disabled = true;
     $('customH').disabled = true;
+    if (typeof syncControls === 'function') syncControls();
+    if (state.codes) repack();
     return true;
   }
 
@@ -2693,7 +2703,7 @@
         state.panelId = s.panel.id || (pw + 'x' + ph);
         if (Object.hasOwn(PANELS.modes, s.panel.colorMode)) state.colorMode = s.panel.colorMode;
       }
-      if (s.encoding === 'gateway' || s.encoding === 'driver') state.encoding = s.encoding;
+      if (s.encoding === 'ink' || s.encoding === 'gateway' || s.encoding === 'driver') state.encoding = s.encoding;
       state.invertBW = !!s.invertBW;
       state.invertRed = !!s.invertRed;
     } catch (e) { /* ignore */ }
@@ -2746,7 +2756,7 @@
       }
     }
     if (q.get('split') === '1') setSplit(true);
-    if (q.get('encoding') === 'driver' || q.get('encoding') === 'gateway') {
+    if (q.get('encoding') === 'ink' || q.get('encoding') === 'driver' || q.get('encoding') === 'gateway') {
       state.encoding = q.get('encoding');
       changed = true;
     }

@@ -907,9 +907,11 @@
   /**
    * @param {Uint8Array} codes
    * @param {number} w @param {number} h
-   * @param {{encoding?:'gateway'|'driver',invertBW?:boolean,invertRed?:boolean,colorMode?:'bw'|'bwr'}} opt
-   *   gateway: 红像素 BW=0、RED=1（网关/prism_image 的线上格式）
+   * @param {{encoding?:'gateway'|'driver'|'ink',invertBW?:boolean,invertRed?:boolean,colorMode?:'bw'|'bwr'}} opt
+   *   gateway: 红像素 BW=0、RED=1（网关/prism_image 的线上格式；BW 1=白）
    *   driver : 红像素 BW=1、RED=1（红点下面也铺白，直接喂控制器更稳）
+   *   ink    : 红像素 BW=0、RED=1（IMAGE/1 线上格式；BW 1=黑）。8250/8359 的对象推送要的是这一档：
+   *            它们把 1 当 ink，所以 gateway 的 1=白 送进去会整帧反色（2026-12-07 实测）。
    */
   function pack(codes, w, h, opt) {
     const o = Object.assign({ encoding: 'gateway', invertBW: false, invertRed: false }, opt || {});
@@ -920,6 +922,7 @@
     const plane1 = bits === 1 && o.colorMode !== 'bw' ? new Uint8Array(planeBytes) : null;
     const nativeCodes = bits === 2 ? [0, 3, 1, 2] : null;
     const driver = plane1 && o.encoding === 'driver';
+    const ink = o.encoding === 'ink';
     for (let y = 0; y < h; y++) {
       const row = y * stride;
       for (let x = 0; x < w; x++) {
@@ -931,7 +934,7 @@
           continue;
         }
         const idx = row + (x >> 3), bit = 0x80 >> (x & 7);
-        const white = driver ? (c !== BLACK) : (c === WHITE);
+        const white = ink ? (c === BLACK) : driver ? (c !== BLACK) : (c === WHITE);
         if (white) plane0[idx] |= bit;
         if (plane1 && c === RED) plane1[idx] |= bit;
       }
