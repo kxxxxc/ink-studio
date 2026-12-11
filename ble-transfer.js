@@ -305,6 +305,63 @@
     return commandChar.writeValueWithResponse(bytes);
   }
 
+  function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+  /* ---------------------------------------------------------------- the two-speed link (cmd 0x34)
+   *
+   * An 8250 tag asks for a 500 ms interval as soon as a link comes up: measured 97 % of wall time asleep
+   * and ~190 uA, and every command still answers - just up to half a second late. That is the price of a
+   * *held* link; this page does not hold one (session opens it per transfer), but the request lands within
+   * the first second of the new link, so even a fresh link starts at 500 ms.
+   *
+   * It is *not* fine for a card push: the object transport moves one 244-byte block per ATT round trip, so a parked
+   * link turns a 20 s transfer into hours. The tag switches itself on the bulk opcodes (0x20/0x21/0x22/0x32 and the
+   * panel commands); what is left for this page is to make that switch happen *before* the first block and to wait
+   * until the link layer says it landed. The request is the tag's, the grant is the central's (Chrome's), and only
+   * the negotiated interval is the truth - hence the polling.
+   *
+   * A tag that does not know 0x34 (the 8359 line, or an older 8250 image) answers 0x8F or not at all; the transfer
+   * then simply runs on whatever interval the link already has.
+   */
+  let linkBurst = false;
+  const BURST_IV = 60;              // 60 x 1.25 ms = 75 ms; at or below this the link is a burst link
+
+  async function connSpeed(mode, timeoutMs = 2500) {
+    /* The whole 8-byte answer is required: the interval is at bytes 3..4, so a short frame cannot be taken as
+     * "granted", which would skip the wait for a burst that never came. */
+    const p = await command([0x34, mode], (q) => q[0] === 0xb4 && q.length >= 5, timeoutMs, '链路速率 0x34');
+    /* [B4][00][want][iv:2][lat:2][asks] */
+    return { want: p[2], iv: p.length >= 5 ? (p[3] | (p[4] << 8)) : 0 };
+  }
+
+  async function burstLink() {
+    if (linkBurst) return true;
+    try {
+      let r = await connSpeed(1);
+      for (let i = 0; i < 20 && r.iv > BURST_IV; i++) {
+        await sleep(120);
+        r = await connSpeed(2);
+      }
+      linkBurst = r.iv <= BURST_IV;
+      if (!linkBurst) setStatus('价签没有接受快速链路（当前 ' + (r.iv * 1.25).toFixed(0) + ' ms），按现有速率传输…', 'warn');
+    } catch (error) {
+      linkBurst = false;
+      setStatus('这台价签不支持链路提速（' + ((error && error.message) || error) + '），按现有速率传输…', '');
+    }
+    return linkBurst;
+  }
+
+  /* Not used by this page any more (the link is released, not parked) but kept on the API: cards.js and the
+   * bench scripts drive a link they hold themselves, and the tag would otherwise sit in burst for its 3 s hold. */
+  async function parkLink() {
+    if (!linkBurst) return;
+    linkBurst = false;
+    try { await connSpeed(0, 4000); } catch (error) { /* older image: nothing to park */ }
+  }
+
+  /* There is no user-facing 连接 button: `session()` opens the link right before the operation and
+   * `releaseConnection()` closes it in `finally`. A tag that parks itself at 500 ms is only cheap while
+   * nobody is pushing to it, and an open page that holds a link is exactly the state this page avoids. */
   async function requestCardRefresh() {
     if (!connected || !commandChar?.writeValueWithoutResponse) throw new Error('刷新请求需要可用的 BLE 连接');
     const waiter = makeWaiter((p) => p[0] === 0xc5 || p[0] === 0x8f, 2500, '卡片刷新回执');
@@ -471,7 +528,15 @@
     }
   }
 
+  /* The link is opened for this transfer only, so there is nothing to park afterwards: `session()`
+   * drops it in `finally`. Bursting first is still needed - the tag asks for 500 ms as soon as a link
+   * comes up, and the bulk opcodes alone would leave the first blocks on that interval. */
   async function sendImage() {
+    await burstLink();
+    await sendImageOnBurst();
+  }
+
+  async function sendImageOnBurst() {
     const status = await beforeTransfer('读取价签传图状态', queryStatus);
     if (status.active) return;
     lab.finishPendingRender();
@@ -484,7 +549,9 @@
       throw new Error('画布与设备规格不符：' + panelDescription(panel));
     }
 
-    const packed = lab.B.pack(codes, w, h, { colorMode, encoding: 'driver' });
+    /* 1 = ink is the IMAGE/1 convention (and the 8359 panel's black plane): `driver` packs
+     * 1 = white, which inverted every image except its red plane. */
+    const packed = lab.B.pack(codes, w, h, { colorMode, encoding: 'ink' });
     const planes = packed.plane1 ? [packed.plane0, packed.plane1] : [packed.plane0];
     const mtu = await beforeTransfer('查询 ATT MTU', queryMtu);
     $('bleProgress').max = packed.bytes;
@@ -501,7 +568,7 @@
       return;
     }
     const refreshMs = (refresh.packet[4] << 8) | refresh.packet[5];
-    setStatus('传图、Flash CRC32 回读校验和屏幕刷新均已完成（' + (refreshMs / 1000).toFixed(1) + ' 秒）。蓝牙已由页面自动断开。', 'good');
+    setStatus('传图、Flash CRC32 回读校验和屏幕刷新均已完成（' + (refreshMs / 1000).toFixed(1) + ' 秒）。蓝牙链路已释放。', 'good');
   }
 
   async function connect() {
@@ -644,6 +711,10 @@
       updateControls();
     },
     runBusy, command, writeWithResponse, queryMtu, requestCardRefresh, crc32,
+    // The two-speed link, for hosts that want to pre-burst before their own first block (cards.js does not
+    // need it: the tag speeds up on 0x32/0x21 by itself and parks ~3 s later). sendImage() still calls
+    // burstLink() because the tag asks for 500 ms within the first second of every new link.
+    burstLink, parkLink,
   };
   initDevices();
   updateControls();
