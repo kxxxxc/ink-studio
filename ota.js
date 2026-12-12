@@ -425,6 +425,7 @@
       '），正在切槽并重启；约 10 秒后重连，HELLO 的 feature 字节会变。';
     status(line, 'good');
     log(line);
+    forgetCaps();
     await new Promise((resolve) => setTimeout(resolve, 1500));
     return result;
   }
@@ -501,6 +502,7 @@
       $('otaProgress').value = body.length;
       log('0xA2 rc=0：价签已接受固件，正在切换槽并重启。');
       status('已通过价签验签，价签将在约 1 秒后重启。', 'good');
+      forgetCaps();
       await new Promise((resolve) => setTimeout(resolve, 1500));
       status('等待重启：约 10 秒后重新连接，再读取 OTA 状态确认 seq_active。', 'warn');
       log('重新连接后确认“在跑槽”的 seq 已变成 ' + pkg.seq +
@@ -508,6 +510,22 @@
     } finally {
       stopNotify();
     }
+  }
+
+  /* A freshly installed image is the one moment the capability document is guaranteed to be out of
+   * date: cards, ops, limits and fonts all live inside it. Drop this browser's copy *and* ask the
+   * gateway to re-read the tag once it has had time to reboot, so the card picker of a reflashed
+   * device stops showing the previous image's cards. Failing that read is harmless - the old copy is
+   * gone either way and the next selection tries again. */
+  function forgetCaps() {
+    const caps = window.INK_CAPS;
+    const addr = capsAddr || (link && link.tagKey) || '';
+    if (!caps || !addr || !caps.forget) return;
+    caps.forget(addr);
+    setTimeout(() => {
+      if (document.hidden) return;   // a backgrounded tab can try on its next selection
+      caps.for(addr, { refresh: true }).catch(() => null);
+    }, 15000);
   }
 
   function guard(action) {
@@ -592,6 +610,16 @@
       sync();
     }
   });
+  /* Slot ceiling and package limits come from CAPS; a background read that changes them must reach
+   * the button, not just the next selection. */
+  if (window.INK_CAPS && window.INK_CAPS.subscribe) {
+    window.INK_CAPS.subscribe((event) => {
+      if (!event || !event.handle || !capsAddr || event.addr !== capsAddr) return;
+      capsHandle = event.handle;
+      renderPkg();
+      sync();
+    });
+  }
 
   renderStatus();
   renderPkg();

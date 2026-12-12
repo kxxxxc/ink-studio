@@ -231,6 +231,7 @@ node tools/bwr-studio/test-core.js       # 图像算法
 node tools/bwr-studio/test-fonts.js      # FNT1 编解码、GB2312 字表、四档预设、0x47 帧、U5 地址防漂移
 node tools/bwr-studio/test-fonts-browser.js   # 真跑一遍浏览器：页签形状 + 预览 + 生成 → 回传字节 → 再校验
 node tools/bwr-studio/test-quotepack.js  # 8250 固定文案一言：RPK1 重打包 + CAPS assetCards 解析
+node tools/bwr-studio/test-caps.js       # CAPS 取数策略：先用旧副本、后台刷新、负缓存、无 localStorage
 ```
 
 `test-fonts.js` 20 项、`test-core.js` 21 项。`test-fonts-browser.js` 找不到 Chrome 就打印 SKIP，

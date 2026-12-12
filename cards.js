@@ -193,7 +193,8 @@
   }
 
   /* CAPS for the selected tag, shared with the image and OTA tabs through INK_CAPS's own cache.
-   * It costs one gateway request per address per page life, and the gateway caches it for 10 min. */
+   * It costs one gateway request per address per page life, and the gateway keeps the document in
+   * RAM and on flash, so a tag seen before answers without a BLE session at all. */
   async function syncCaps(state) {
     const addr = state && state.hasDevice ? state.tagKey || '' : '';
     if (!addr) {
@@ -210,6 +211,32 @@
     if (addr !== capsAddr) return;
     capsHandle = handle;
     applyModeOptions();
+  }
+
+  /* A device can gain or lose a card page, but only by being reflashed: CAPS is a compile-time
+   * constant. A reflash does not reload this tab, so the picker has to follow a background read.
+   * The selected id is kept when it still exists and the device's first card is used when it does
+   * not (applyModeOptions does that), with a line saying what happened instead of the list silently
+   * shifting under the user's cursor. */
+  function onCaps(event) {
+    if (!event || !event.handle || !capsAddr || event.addr !== capsAddr) return;
+    const next = event.handle;
+    const before = capsHandle;
+    if (before && window.INK_CAPS && window.INK_CAPS.sameDoc &&
+        window.INK_CAPS.sameDoc(before, next)) return;
+    const wanted = $('cardMode') ? $('cardMode').value : '';
+    capsHandle = next;
+    applyModeOptions();
+    updateControls();
+    const lost = before && wanted && !next.cards.some((card) => String(card.id) === String(wanted));
+    if (lost) {
+      const now = next.cards[0];
+      status('设备能力已更新：原来选中的卡片 id ' + wanted + ' 不在设备上了，已切到「' +
+        (now ? now.name : '无卡片') + '」。', 'warn');
+    } else if (before) {
+      status('设备能力已更新：' + next.panel.w + ' × ' + next.panel.h + '，' +
+        next.cards.length + ' 张卡（' + (next.role === 'rescue' ? '救援镜像' : next.model || '设备自报') + '）。', 'good');
+    }
   }
 
   function quoteRows() {
@@ -1110,6 +1137,7 @@
     updateControls();
     void syncCaps(state);
   });
+  if (window.INK_CAPS && window.INK_CAPS.subscribe) window.INK_CAPS.subscribe(onCaps);
   applyModeOptions();
   updateForm();
 })();

@@ -945,6 +945,21 @@
     }
     updateControls();
   }
+  /* A reflashed device can gain or lose font slots; the background read that notices must reach the
+   * status line, not just the next selection. */
+  if (window.INK_CAPS && window.INK_CAPS.subscribe) {
+    window.INK_CAPS.subscribe((event) => {
+      if (!event || !event.handle || !fontAddr || event.addr !== fontAddr) return;
+      fontSlots = event.handle.fonts;
+      if (fontSlots && fontSlots.length) {
+        status('fontStatus', '设备自报的字库槽：' +
+          fontSlots.map((f) => f.name + (f.kinds.length ? '（' + f.kinds.join('/') + '）' : '')).join('、'), '');
+      } else if (fontSlots && !fontSlots.length) {
+        status('fontStatus', '这台设备的 CAPS 没有列出字库槽（只做固件升级的镜像？），写入会被拒绝。', 'warn');
+      }
+      updateControls();
+    });
+  }
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
