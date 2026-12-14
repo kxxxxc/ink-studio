@@ -606,17 +606,20 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <pre id="selftest" hidden></pre>
 <noscript><div class="noscript">Ink Studio 需要 JavaScript。</div></noscript>
+<!-- quotepack.js 必须在 cards.js 之前：卡片页的文案行由 QUOTEPACK.parseRows 解析，而 updateForm()
+     在 cards.js 载入时就可能走一言面板（本地存了「每日一言」版式的页面）。下面这段 script 引用
+     必须保持连续，prism-ble 的 build_studio.py 会整段换成 /studio.js。 -->
 <script src="core.js"></script>
 <script src="panels.js"></script>
 <script src="app.js?v=6"></script>
 <script src="ble-transfer.js?v=6"></script>
-<script src="cards.js?v=4"></script>
+<script src="quotepack.js?v=2"></script>
+<script src="quotepack-base.js?v=2"></script>
+<script src="cards.js?v=5"></script>
 <script src="ota-core.js"></script>
 <script src="ota.js?v=2"></script>
 <script src="fontpack.js?v=2"></script>
 <script src="fonts.js?v=3"></script>
-<script src="quotepack.js"></script>
-<script src="quotepack-base.js"></script>
 <script src="tabs.js?v=2"></script>
 </body>
 </html>

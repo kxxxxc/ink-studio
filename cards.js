@@ -239,19 +239,16 @@
     }
   }
 
-  function quoteRows() {
-    return $('cardQuoteRows').value.split(/\r?\n/).map((raw) => raw.trim()).filter(Boolean).map((line) => {
-      const divider = line.lastIndexOf('|');
-      return divider < 0 ? [line, ''] : [line.slice(0, divider).trim(), line.slice(divider + 1).trim()];
-    });
+  /* 两个 textarea 共用一个解析器（quotepack.js 的 parseRows），产出 {body, source} 对象。
+   * 它必须和 quotepack 的形状一致：之前这里交的是 [正文, 出处] 元组，打包层读 row.body 得到
+   * undefined，于是明明填了示例也报「第 1 条正文不能为空」。 */
+  function quoteRowsOf(id) {
+    const Q = window.QUOTEPACK;
+    return Q ? Q.parseRows($(id).value) : [];   // 只有在 index.html 漏了 quotepack.js 时才会为空
   }
 
-  function fixedQuoteRows() {
-    return $('cardQuoteFixedRows').value.split(/\r?\n/).map((raw) => raw.trim()).filter(Boolean).map((line) => {
-      const divider = line.lastIndexOf('|');
-      return divider < 0 ? [line, ''] : [line.slice(0, divider).trim(), line.slice(divider + 1).trim()];
-    });
-  }
+  const quoteRows = () => quoteRowsOf('cardQuoteRows');
+  const fixedQuoteRows = () => quoteRowsOf('cardQuoteFixedRows');
 
   /* 固定文案一言只在 CAPS 声明了 quote-asset 时可用（8250）。随机一言照旧走 quote（8359）那套，
    * 两者靠 family 区分，不看机型。下拉里两个 id 都能选，所以这里要按当前卡强制切换到对应面板。 */
@@ -294,7 +291,7 @@
   function updateQuoteForm(card) {
     const isFixed = !!(card && card.family === ASSET_QUOTE_FAMILY);
     const rows = isFixed ? fixedQuoteRows() : quoteRows();
-    const size = rows.reduce((n, [body, source]) => n + 2 + encoder.encode(body + source).length, 6);
+    const size = rows.reduce((n, row) => n + 2 + encoder.encode(row.body + row.source).length, 6);
     $('cardQuoteKind').value = isFixed ? 'fixed' : 'random';
     $('cardQuoteKind').disabled = true;   // 能力由 CAPS 决定，用户不改；下拉里选哪个卡就走哪条路
     $('cardQuoteRandom').hidden = isFixed;
@@ -355,7 +352,7 @@
   function quoteBlob(rows) {
     if (rows.length < 1 || rows.length > 255) throw new Error('请输入 1–255 条一言');
     const bytes = [...encoder.encode('QT01'), rows.length, 0];
-    for (const [index, [body, source]] of rows.entries()) {
+    for (const [index, { body, source }] of rows.entries()) {
       const b = encoder.encode(body), s = encoder.encode(source);
       if (b.length < 1 || b.length > 223 || s.length > 39) {
         throw new Error(`第 ${index + 1} 条的一言正文需要 1–223 字节，出处最多 39 字节`);
@@ -602,9 +599,9 @@
     /* 追加到列表末尾，不覆盖已经写好的内容（用户 2026-11-22：「取 7 条一言的时候 append 到最后，
      * 不要删除现有内容」）。同一条正文已经在了就跳过，免得同一句话进包两次。 */
     const existing = quoteRows();
-    const have = new Set(existing.map(([body]) => body));
+    const have = new Set(existing.map((row) => row.body));
     const sizeOf = (body, source) => 2 + encoder.encode(body + source).length;
-    let size = 6 + existing.reduce((n, [body, source]) => n + sizeOf(body, source), 0);
+    let size = 6 + existing.reduce((n, row) => n + sizeOf(row.body, row.source), 0);
     const appended = [];
     let full = '';
     for (const [body, source] of quotes) {
@@ -613,7 +610,7 @@
       const grow = sizeOf(body, source);
       if (size + grow > 16384) { full = '16 KB 已经装满'; break; }
       size += grow;
-      appended.push([body, source]);
+      appended.push({ body, source });
     }
     if (!appended.length) {
       $('cardQuoteStatus').textContent = full
@@ -623,7 +620,7 @@
       return;
     }
     const merged = existing.concat(appended);
-    $('cardQuoteRows').value = merged.map(([body, source]) => (source ? `${body} | ${source}` : body)).join('\n');
+    $('cardQuoteRows').value = merged.map(({ body, source }) => (source ? `${body} | ${source}` : body)).join('\n');
     $('cardQuoteStatus').textContent = `追加了 ${appended.length} 条，现在共 ${merged.length} 条`
       + `（${(size / 1024).toFixed(1)} KB / 16 KB）` + (full ? `；${full}，其余已跳过` : '') + '。';
     updateForm();
@@ -686,6 +683,110 @@
     const p = await request8250([0x0e], 43, '读取屏幕状态');
     return { done: p[8] | (p[9] << 8), faults: p[10] | (p[11] << 8),
       busy: p[21], result: p[22], reason: p[23], idLength: p[30] };
+  }
+
+  /* ---- 8250 的一帧是 20–30 s：0x32 只是"收下了" ------------------------------------------
+   * 台架实测（2.13"、fw 0.9.14，2026-12-13）：`0x32 02` 回 `B2 00 02` 之后，卡片任务还要跑
+   * 28.0 s 才把图刷上玻璃；这一段里任何 `0x32` 都被固件按"面板被占用"回**状态 5**
+   * （src/cmd.c do_show()）。固件这样是对的 —— 中途插一帧会毁掉正在画的图 —— 所以"等"是
+   * 主机这一侧的责任，状态 5 也不是"这张卡不被支持"：
+   *   1) 发之前先等上一帧画完；
+   *   2) 回 5 就等它画完再发，别把 5 当成拒绝上报给用户；
+   *   3) 收下之后再等这一帧画完，读 0x0E 的 task_result 说出真实结果
+   *      （2 已上屏 / 3 失败 / 4 无需重画 / 5 等数据）。
+   * 以前这里发完就报"已切换"，于是 28 s 内再点另一张卡必吃状态 5，用户看到的是
+   * "XX 被价签拒绝（状态 5）"，而屏幕上那张卡其实还在正常刷。 */
+  const CARD_FRAME_BUDGET_MS = 45000;          // 28 s 实测 + 余量；超过它就是真异常，交给用户判断
+  const CARD_SEND_TRIES = 3;                   // 状态 5 是"现在不行"，不是"这张卡不行"：等一会儿再试
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // The 8250 CARD_STATUS busy byte is the firmware's card_busy(): queued, composing, pushing and
+  // the waveform all read 1, and the card job is stepped from main_loop(), so this answers while
+  // the tag is painting instead of blocking.
+  async function waitCardIdle(opRead, deadline, label) {
+    for (;;) {
+      const now = await readCard(opRead);
+      if (!now.busy) return now;
+      if (Date.now() >= deadline) {
+        throw new Error(label + '：价签一直在刷屏，这一帧比预期的 28 秒长了太多；' +
+          '先点「读取状态」看面板，稍后再试。');
+      }
+      status(label + '：价签正在刷屏，等这一帧画完（最多再等 ' +
+        Math.max(1, Math.round((deadline - Date.now()) / 1000)) + ' 秒）…', 'warn');
+      await delay(700);
+    }
+  }
+
+  // 0x0E's card-job verdict, the same bytes card8250.py prints. Absent on images whose CAPS do not
+  // list 0x0E, and a read failure is not worth failing a push that already reached the glass.
+  async function cardFrameVerdict() {
+    const listed = (capsHandle && capsHandle.ops && Array.isArray(capsHandle.ops.status))
+      ? capsHandle.ops.status : [];
+    if (!listed.includes(0x0e)) return null;
+    try {
+      const p = await request([0x0e], 0x8e, 30, '读取屏幕状态');
+      return { result: p[22], reason: p[23] };
+    } catch {
+      return null;
+    }
+  }
+
+  function cardShowMessage(name, verdict, extra, isWeather) {
+    const tail = extra ? '（' + extra + '）' : '';
+    if (!verdict) return name + ' 已切换（设备自报的选卡命令，选卡即刷）' + tail + '。';
+    if (verdict.result === 2) return name + ' 已上屏' + tail + '。';
+    if (verdict.result === 4) return name + ' 无需重画：玻璃上已经是这张图' + tail + '。';
+    if (verdict.result === 5) {
+      return name + ' 没有上屏：价签还没有这张卡的数据，屏上保留原画面。' +
+        (isWeather
+          ? '天气由网关用 LINK/1 补：约 1–2 分钟内到达，价签拿到后会自己整刷（约 25 秒）；'
+            + '这期间别让页面占着蓝牙，网关要拿射频去连价签。'
+          : '');
+    }
+    if (verdict.result === 3) {
+      return name + ' 刷新失败（面板错误 ' + verdict.reason + '），请看价签屏幕或点「读取状态」。';
+    }
+    return name + ' 已切换' + tail + '。';
+  }
+
+  /* One select-and-show on a 8250: wait out the previous frame, send 0x32 until it is accepted,
+   * then wait out this one and report what the tag says happened. Returns the 0x0E verdict or null.
+   * A select-only image whose status op is not the 8250's 0x33 has nothing to wait on: it gets the
+   * single send the page has always done. The ack itself is immediate in the firmware, but one bench
+   * round trip through a parked 500 ms link measured 14 s, so this waits 20 s instead of the 8 s the
+   * old line assumed - a late ack must not turn into "the switch failed" while the tag is painting. */
+  async function showCard8250(id, label, opLayout = 0x32, opRead = 0x33) {
+    if (opRead !== 0x33) {
+      const ack = await ble.command([opLayout, id],
+        (packet) => packet[0] === (opLayout | 0x80) && packet.length >= 2, 20000, label);
+      if (ack[1]) throw new Error(label + '被价签拒绝（状态 ' + ack[1] + '）');
+      return null;
+    }
+    // 1) The previous frame, if it is still painting. 0x32 during it would answer 5.
+    await waitCardIdle(0x33, Date.now() + CARD_FRAME_BUDGET_MS, label);
+    // 2) Send. 5 means "not now" (a probe, a test frame, an image session holds the glass), so wait it
+    //    out and try again - a bounded number of times, because a tag that keeps saying 5 is a real fault.
+    let ack;
+    for (let tries = 1; ; tries++) {
+      ack = await ble.command([opLayout, id],
+        (packet) => packet[0] === (opLayout | 0x80) && packet.length >= 2, 20000, label);
+      if (!ack[1]) break;
+      if (ack[1] !== 5) throw new Error(label + '被价签拒绝（状态 ' + ack[1] + '）');
+      if (tries >= CARD_SEND_TRIES) {
+        throw new Error(label + '没切过去：价签连续 ' + tries + ' 次回状态 5（屏幕被别的任务占着），' +
+          '先点「读取状态」看面板，稍后再试。');
+      }
+      status(label + '：价签正忙（状态 5），等它把上一帧画完再发…', 'warn');
+      await delay(1000);
+      await waitCardIdle(0x33, Date.now() + CARD_FRAME_BUDGET_MS, label);
+    }
+    if (ack[2] !== undefined && ack[2] !== id) {
+      throw new Error(label + '切换回执的卡号是 ' + ack[2] + '，不是 ' + id);
+    }
+    // 3) Accepted is not painted: this frame still has 20-30 s of panel work in front of it.
+    status(label + ' 已被受理，正在整刷（约 25 秒）…', 'warn');
+    await waitCardIdle(0x33, Date.now() + CARD_FRAME_BUDGET_MS, label);
+    return cardFrameVerdict();
   }
 
   async function push8250Calendar() {
@@ -829,13 +930,14 @@
     status(`固定文案一言资产已推送：${rows.length} 条 / ${built.chars} 字 / ` +
       `${(built.bytes / 1024).toFixed(1)} KB${result.blocks ? `（${result.blocks} 块）` : ''}。`, 'good');
 
-    // 8250 的选卡即刷：0x32 6（DISP_QUOTE）让固件从刚落的 RPK1 里画一言卡。发完等一帧整刷（约 25 s）。
+    // 8250 的选卡即刷：0x32 6（DISP_QUOTE）让固件从刚落的 RPK1 里画一言卡。发完等这一帧画完
+    // （showCard8250 自己等，约 25 s；忙时回的状态 5 也在这里被等掉）。
     // id 取当前卡的 CAPS 值，不写死 6 - 将来 id 变了只需改固件 CAPS。
-    const showId = cardMode();
-    const ack = await ble.command([0x32, showId], (p) => p[0] === 0xb2 && p.length >= 2, 8000, '显示一言卡（0x32）');
-    if (ack[1]) throw new Error(`价签拒绝显示一言卡（状态 ${ack[1]}）；资产已落盘，可稍后重试选卡。`);
-    status('一言卡已受理，正在整刷（约 25 秒，期间蓝牙可能断开）…', 'warn');
-    await new Promise((resolve) => setTimeout(resolve, 30000));
+    const verdict = await showCard8250(cardMode(), '一言卡');
+    if (verdict && verdict.result !== 2 && verdict.result !== 4) {
+      throw new Error(cardShowMessage('一言卡', verdict, '', false) +
+        `资产已落盘（${(built.bytes / 1024).toFixed(1)} KB），可稍后再点一次推送。`);
+    }
     status(`固定文案一言已上屏：${rows.length} 条 / ${built.chars} 字 / ` +
       `${(built.bytes / 1024).toFixed(1)} KB。价签按日期每天轮播一条。`, 'good');
   }
@@ -1001,14 +1103,14 @@
         await request8250([0x30, ...date], 9, '同步本机时间');
       }
       if (weather) notes.push('天气数据取自价签自己的缓存');
-      const ack = await ble.command([p.opLayout, p.id], (packet) => packet[0] === (p.opLayout | 0x80), 8000, p.name);
-      if (ack[1]) throw new Error(p.name + '被价签拒绝（状态 ' + ack[1] + '）');
-      if (ack[2] !== undefined && ack[2] !== p.id) {
-        throw new Error(p.name + '切换回执的卡号是 ' + ack[2] + '，不是 ' + p.id);
-      }
-      // Select-and-show: there is no separate refresh, and the data the card uses is already on the tag.
-      status(p.name + ' 已切换（设备自报的选卡命令，选卡即刷）。' +
-        (notes.length ? '（' + notes.join('；') + '）' : ''), 'good');
+      /* 选卡即刷 = 一帧 20–30 s 的面板工作。0x32 的 `B2 00` 只是收下，玻璃是后来才画的，
+       * 这中间再发一条 0x32 会拿到状态 5（busy）—— 以前这里把 5 直接当失败抛给用户，
+       * 用户看到的就是「天气被价签拒绝（状态 5）」。showCard8250() 等上一帧、把 5 等掉、
+       * 再等本帧画完，并按 0x0E 的真实结果说话。 */
+      const verdict = await showCard8250(p.id, p.name, p.opLayout, p.opRead);
+      const extra = notes.join('；');
+      status(cardShowMessage(p.name, verdict, extra, p.weather),
+        verdict && verdict.result === 3 ? 'bad' : verdict && verdict.result === 5 ? 'warn' : 'good');
       return;
     }
     const saved = p.opRead ? await readCard(p.opRead) : null;
@@ -1075,8 +1177,32 @@
 
   // Every card operation is a session: connect on demand, disconnect in the transport's finally.
   const run = (action) => ble.session(async () => { status(''); await action(); }, (error) => status(error, 'bad'));
+  function pushSelectedCard() {
+    const p = pushProfile();
+    if (!ble.selectCardAndSync || !p.weather || p.opLayout !== 0x32 || p.opRead !== 0x33 || p.full)
+      return run(pushCard);
+
+    return ble.runBusy(async () => {
+      const deadline = Date.now() + CARD_FRAME_BUDGET_MS;
+      status(p.name + '正在切换并同步数据…');
+      for (;;) {
+        const result = await ble.selectCardAndSync(p.id);
+        if (result.status === 0) {
+          if (result.synced)
+            status(p.name + '已切换，数据同步完成，价签会自行刷新。', 'good');
+          else
+            status(p.name + '已切换，数据同步未完成，网关会继续尝试。', 'warn');
+          return;
+        }
+        if (result.status !== 5) throw new Error(p.name + '切换失败（状态 ' + result.status + '）');
+        if (Date.now() >= deadline) throw new Error(p.name + '切换超时，价签仍在忙。');
+        status('价签正在刷屏，稍后重试切换…', 'warn');
+        await delay(3000);
+      }
+    }, (error) => status(error, 'bad'));
+  }
   const search = () => inputTask(searchCities, 'cardWeatherStatus');
-  $('cardPush').addEventListener('click', () => run(pushCard));
+  $('cardPush').addEventListener('click', pushSelectedCard);
   $('cardRead').addEventListener('click', () => run(showCardStatus));
   $('cardQuoteNext').addEventListener('click', () => run(nextQuote));
   $('cardSearch').addEventListener('click', search);

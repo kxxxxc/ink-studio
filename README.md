@@ -230,9 +230,14 @@ Gitee 只作为源码仓库。GitHub Actions 工作流 `.github/workflows/ink-st
 node tools/bwr-studio/test-core.js       # 图像算法
 node tools/bwr-studio/test-fonts.js      # FNT1 编解码、GB2312 字表、四档预设、0x47 帧、U5 地址防漂移
 node tools/bwr-studio/test-fonts-browser.js   # 真跑一遍浏览器：页签形状 + 预览 + 生成 → 回传字节 → 再校验
-node tools/bwr-studio/test-quotepack.js  # 8250 固定文案一言：RPK1 重打包 + CAPS assetCards 解析
+node tools/bwr-studio/test-quotepack.js  # 8250 固定文案一言：RPK1 重打包 + 文案行解析 + CAPS assetCards 解析
 node tools/bwr-studio/test-caps.js       # CAPS 取数策略：先用旧副本、后台刷新、负缓存、无 localStorage
+node tools/bwr-studio/test-quote-push.js # 真跑一遍浏览器：2.13 选「一言（固定）」→ 填示例 → 点推送，验打出的 RPK1
 ```
+
+`test-quote-push.js` 读的是网关页的拼包产物，先跑
+`py -3 prism-ble/main/web/build_studio.py tools/bwr-studio prism-ble/main/web .tmp/studio-bundle`；它把
+`objPush` 换掉，只验到「页面打出来的字节」为止（不碰硬件、不用真机）。
 
 `test-fonts.js` 20 项、`test-core.js` 21 项。`test-fonts-browser.js` 找不到 Chrome 就打印 SKIP，
 可以用 `INK_CHROME=<chrome.exe>` 指定路径；它在 headless Chrome 里检查「只有四档预设、没有 16/24
