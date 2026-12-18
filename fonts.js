@@ -195,6 +195,10 @@
     return option && option.dataset.ok === '1' ? option.dataset.family : '';
   }
 
+  function currentBold() {
+    return !!($('fontBold') && $('fontBold').checked);
+  }
+
   function currentFaceId() {
     const select = $('fontFace');
     return select.options[select.selectedIndex]?.value || '';
@@ -645,7 +649,7 @@
     try {
       const hello = await ble.command([0x2e], (p) => p[0] === 0xae && p.length >= 2, 4000, 'HELLO');
       if (hello.length < 6) return false;          // AE 01 = the 8250 R: firmware kind only
-      return (hello[5] & 0x04) !== 0;              // bit2 = OBJ_FEAT_ASSET
+      return (hello[5] & 0x12) === 0x12;          // asset sink and window progress
     } catch (e) {
       return false;                                // no HELLO: an old image, keep 0x47
     }
@@ -671,7 +675,7 @@
     $('fontProgress').value = 1;
     const secs = ((Date.now() - started) / 1000).toFixed(0);
     status('fontStatus', `写完了：${F.kb(size)} 由价签逐页回读并校验（kind 3，` +
-      (result.blocks || 0) + ` 个 4 KiB 块，${secs} s，CRC ${F.hex(crc, 8)}）。`
+      (result.blocks || 0) + ` 个上传块，${secs} s，CRC ${F.hex(crc, 8)}）。`
       + ' 现在给价签断电重启 —— 字库只在开机那一次加载（pak_init_u5），重启前画的还是旧字库。', 'good');
   }
 
@@ -973,7 +977,7 @@
   });
   window.INK_FONTS = {
     faces: FACES, presets: F.PRESETS, defaultPreset: F.DEFAULT_PRESET,
-    installed, resolveFace, currentFamily, currentPreset, activeSizes, zoomValue,
+    installed, resolveFace, currentFamily, currentBold, currentPreset, activeSizes, zoomValue,
     buildNow, upload, download, rasterizeRange, makeRaster, drawPreview,
     get blob() { return blob; },
     get built() { return built; },

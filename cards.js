@@ -41,6 +41,8 @@
   ];
   const pad = (v) => String(v).padStart(2, '0');
   const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  // 本地日期对应的 1970-01-01 起天数，与固件 card_today() 同一口径；一言包用它作首日，按日顺序轮播。
+  const civilDay = (d = new Date()) => Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
   const le16 = (v) => [v & 255, (v >>> 8) & 255];
   const cardMode = () => Number($('cardMode').value);
   const legacyWeatherMode = (mode) => mode === 2 || mode === 3;
@@ -283,7 +285,7 @@
       // A quote-only pack still carries its 40-byte header and a 24-byte directory row per entry (faces + 12/13).
       const own = useQuote ? Q.HEADER + (2 + faces.length) * Q.ENTRY + 3 : 0;
       const bytes = base + own + per * cps.length
-        + encoder.encode(text).length + 1 + encoder.encode('FW=0.8.1\nN=0\n').length + 1;
+        + encoder.encode(text).length + 1 + encoder.encode('FW=0.8.1\nCARD=quote\nN=0\n').length + 1;
       return { bytes, chars: cps.length, limit: useQuote ? Q.MAX_QUOTE_BYTES : Q.MAX_BYTES };
     } catch { return null; }
   }
@@ -339,14 +341,24 @@
     updateControls();
   }
 
-  function countdownPacket() {
+  /* 倒计时表单 -> 共享字段。8250 的 0x31 只收目标日期；8359 的 0x50 还带标题/正文。0.9.33 起 8250 的
+   * 标题/正文改走动态字模包（QUOTEPACK.buildCountdown），所以这里的字符串和字节长度两路都要保留。 */
+  function countdownFields() {
     const [year, month, day] = $('cardCdDate').value.split('-').map(Number);
     if (!$('cardCdDate').value || !$('cardCdDate').validity.valid) throw new Error('请输入 2000–2099 年内的目标日期');
-    const title = encoder.encode($('cardCdTitle').value.trim());
-    const body = encoder.encode($('cardCdBody').value.trim());
-    if (!title.length || title.length > 47) throw new Error('倒计时标题需要 1–47 字节');
-    if (body.length > 119) throw new Error('倒计时正文最多 119 字节');
-    return [0x50, ...le16(year), month, day, title.length, ...title, body.length, ...body];
+    const title = $('cardCdTitle').value.trim();
+    const body = $('cardCdBody').value.trim();
+    const titleBytes = encoder.encode(title);
+    const bodyBytes = encoder.encode(body);
+    if (!titleBytes.length || titleBytes.length > 47) throw new Error('倒计时标题需要 1–47 字节');
+    if (bodyBytes.length > 119) throw new Error('倒计时正文最多 119 字节');
+    return { year, month, day, title, body, titleBytes, bodyBytes };
+  }
+
+  function countdownPacket() {
+    const f = countdownFields();
+    return [0x50, ...le16(f.year), f.month, f.day, f.titleBytes.length, ...f.titleBytes,
+      f.bodyBytes.length, ...f.bodyBytes];
   }
 
   function quoteBlob(rows) {
@@ -755,9 +767,9 @@
    * single send the page has always done. The ack itself is immediate in the firmware, but one bench
    * round trip through a parked 500 ms link measured 14 s, so this waits 20 s instead of the 8 s the
    * old line assumed - a late ack must not turn into "the switch failed" while the tag is painting. */
-  async function showCard8250(id, label, opLayout = 0x32, opRead = 0x33) {
+  async function showCard8250(id, label, opLayout = 0x32, opRead = 0x33, extra = []) {
     if (opRead !== 0x33) {
-      const ack = await ble.command([opLayout, id],
+      const ack = await ble.command([opLayout, id, ...extra],
         (packet) => packet[0] === (opLayout | 0x80) && packet.length >= 2, 20000, label);
       if (ack[1]) throw new Error(label + '被价签拒绝（状态 ' + ack[1] + '）');
       return null;
@@ -768,7 +780,7 @@
     //    out and try again - a bounded number of times, because a tag that keeps saying 5 is a real fault.
     let ack;
     for (let tries = 1; ; tries++) {
-      ack = await ble.command([opLayout, id],
+      ack = await ble.command([opLayout, id, ...extra],
         (packet) => packet[0] === (opLayout | 0x80) && packet.length >= 2, 20000, label);
       if (!ack[1]) break;
       if (ack[1] !== 5) throw new Error(label + '被价签拒绝（状态 ' + ack[1] + '）');
@@ -787,6 +799,76 @@
     status(label + ' 已被受理，正在整刷（约 25 秒）…', 'warn');
     await waitCardIdle(0x33, Date.now() + CARD_FRAME_BUDGET_MS, label);
     return cardFrameVerdict();
+  }
+
+  async function pushDynamicCountdown(p, f) {
+    const Q = window.QUOTEPACK;
+    const core = window.OTA_CORE;
+    const fonts = window.INK_FONTS;
+    if (!Q || !core || !fonts) throw new Error('缺少 quotepack.js / ota-core.js / fonts.js，无法生成倒计时字模');
+    if (!p.textCap) throw new Error('这台设备没有声明 limits.text，不能发送动态倒计时字模');
+    if (!Q.buildCountdown || !Q.verifyCountdown) throw new Error('页面缺少倒计时字模打包器（请更新 quotepack.js）');
+
+    const cps = Q.countdownChars(f.title, f.body);
+    if (!cps.length) throw new Error('倒计时标题/正文里没有可打包的字符');
+    const family = fonts.currentFamily() || 'Microsoft YaHei';
+    const bold = typeof fonts.currentBold === 'function' ? fonts.currentBold() : false;
+    const raster = fonts.makeRaster(family, 150, bold);
+    const faces = [];
+    for (const [id, px] of [[Q.ID_CD_FONT24, 24], [Q.ID_CD_FONT16, 16]]) {
+      const stride = (px + 7) >> 3;
+      const cell = stride * px;
+      const { px: chosen, baseline } = raster.choosePx(cps, px, px);
+      const glyphs = [];
+      for (const cp of cps) {
+        const g = raster.packGlyph(cp, chosen, px, px, baseline);
+        if (g.bits.length === cell) glyphs.push({ cp, bits: g.bits });
+      }
+      faces.push({ id, w: px, h: px, glyphs });
+    }
+
+    status('正在打包倒计时字模…');
+    const built = Q.buildCountdown({
+      title: f.title, body: f.body, fw: (capsHandle && capsHandle.fw) || '', faces,
+    });
+    Q.verifyCountdown(built.body);
+    if (built.bytes > p.textCap) {
+      throw new Error(`倒计时字模包 ${built.bytes} B 超过价签上限 ${p.textCap} B`);
+    }
+    const crc = Q.crc32(built.body);
+    const pkg = {
+      body: built.body, len: built.bytes, crc,
+      seq: 1, sha: new Uint8Array(32), sig: new Uint8Array(64), keyId: 0,
+    };
+    status(`正在推送倒计时动态字模 ${(built.bytes / 1024).toFixed(1)} KB（${built.chars} 字）…`);
+    const result = await core.objPush(ble, pkg, {
+      kind: 4,
+      meta: core.objId(4, built.bytes, crc),
+      endPayload: false,
+      beginTimeoutMs: 30000,
+      abortFirst: true,
+      durable: typeof ble.objPushBlock !== 'function' && await core.objFlushSupported(ble),
+      stage: (s) => status(`倒计时字模推送：${s}…`),
+      progress: (got, total) => {
+        if (got !== total) status(`倒计时字模 ${(got / 1024).toFixed(1)} / ${(total / 1024).toFixed(1)} KB…`);
+      },
+    });
+
+    status('倒计时字模已落盘；同步时间并设置目标日期…');
+    const now = new Date();
+    const date = [...le16(now.getFullYear()), now.getMonth() + 1, now.getDate(),
+      now.getHours(), now.getMinutes(), now.getSeconds()];
+    await request8250([0x30, ...date], 9, '同步本机时间');
+    await request8250([0x31, ...le16(f.year), f.month, f.day], 8, '写入倒计时目标日期');
+
+    const verdict = await showCard8250(p.id, '倒计时卡', p.opLayout, p.opRead);
+    if (verdict && verdict.result !== 2 && verdict.result !== 4) {
+      throw new Error(cardShowMessage('倒计时卡', verdict, '', false) +
+        `动态字模已落盘（${(built.bytes / 1024).toFixed(1)} KB），可稍后再点一次推送。`);
+    }
+    status(`倒计时卡已上屏（动态字模 ${(built.bytes / 1024).toFixed(1)} KB` +
+      `${result.blocks ? ` / ${result.blocks} 块` : ''}）。当前一言包已被这张卡替换；` +
+      '以后要同时显示一言和倒计时，需要固件新增一张卡片。', 'good');
   }
 
   async function push8250Calendar() {
@@ -868,7 +950,8 @@
 
     const family = fonts.currentFamily() || 'Microsoft YaHei';
     const threshold = 150;
-    const raster = fonts.makeRaster(family, threshold, false);
+    const bold = typeof fonts.currentBold === 'function' ? fonts.currentBold() : false;
+    const raster = fonts.makeRaster(family, threshold, bold);
     const sizes = quoteFaces();
 
     const glyphSets = new Map(sizes.map(([px]) => [px, []]));
@@ -894,13 +977,13 @@
     if (useQuote) {
       // Faces carry their own id and cell: 10 = body, 11 = title/source, whatever the size this panel needs.
       built = Q.buildQuote({
-        rows, fw,
+        rows, fw, day: civilDay(),
         faces: sizes.map(([px], i) => ({ id: i === 0 ? Q.ID_FONT24 : Q.ID_FONT16, w: px, h: px, glyphs: glyphSets.get(px) })),
       });
     } else {
       const font16 = sizes.length > 1;
       built = Q.build(Uint8Array.from(atob(window.QUOTEPACK_BASE_B64), (c) => c.charCodeAt(0)), {
-        rows, fw, font16,
+        rows, fw, font16, day: civilDay(),
         glyphs24: glyphSets.get(24) || [],
         glyphs16: font16 ? glyphSets.get(16) : [],
       });
@@ -922,6 +1005,7 @@
       endPayload: false,                      // kind 3/4 收尾是裸 0x22
       beginTimeoutMs: 30000,                  // 8250 的擦除 + 面板启动窗口
       abortFirst: true,
+      durable: typeof ble.objPushBlock !== 'function' && await core.objFlushSupported(ble),
       stage: (s) => status(`资产包推送：${s}…`),
       progress: (got, total) => {
         if (got !== total) status(`资产包推送 ${(got / 1024).toFixed(1)} / ${(total / 1024).toFixed(1)} KB…`);
@@ -980,6 +1064,7 @@
         caps: true, name: card.name, id: card.id, fields: card.fields, family: card.family,
         opLayout: ops.card[0], opRender: ops.card[1] || 0, opRead: ops.card[2] || 0,
         opShow: ops.show[0] || 0, full: !!ops.card[1],
+        textCap: capsHandle && capsHandle.limits ? (capsHandle.limits.text || 0) : 0,
         week: card.fields.includes('ym'),
         rest: card.fields.includes('ym'),
         weather: card.family === 'weather',
@@ -992,7 +1077,7 @@
     const mode = cardMode();
     return {
       caps: false, name: LEGACY_MODES[mode] || '卡片', id: mode, fields: currentFields(), family: '',
-      opLayout: 0x44, opRender: 0x45, opRead: 0x46, opShow: 0x14, full: true,
+      opLayout: 0x44, opRender: 0x45, opRead: 0x46, opShow: 0x14, full: true, textCap: 0,
       week: mode <= 2, rest: mode <= 2, weather: legacyWeatherMode(mode), countdown: mode === 4,
       quotes: mode === 5, moon: mode === 7, needsPlace: legacyWeatherMode(mode),
       legacy8250: legacy8250Panel(),
@@ -1029,7 +1114,11 @@
     if (p.caps && p.family === 'image') throw new Error('「' + p.name + '」就是传图：请到图片页发送图像。');
     if (p.needsPlace) await ensureGatewayCfg();
     const week = p.week ? Number($('cardWeek').value) : 0;
-    const countdown = p.countdown ? countdownPacket() : null;
+    // 0.9.33 countdown on a select-only 8250: title/body go into the shared dynamic-text pack (kind 4), not
+    // into 8359's 0x50 packet. Keep `countdown` null so the old "no write op" guard does not fire; the
+    // dedicated branch below builds the pack, sets 0x31 and shows the card.
+    const dynamicCountdown = p.caps && p.countdown && p.family === 'countdown' && !p.full && !!p.textCap;
+    const countdown = p.countdown && !dynamicCountdown ? countdownPacket() : null;
     const quotes = p.quotes ? quoteBlob(quoteRows()) : null;
     const place = p.needsPlace ? location() : null;
     const year = new Date().getFullYear();
@@ -1090,8 +1179,13 @@
     } else {
       // Select-only device: the 0x32 frame carries the card id and both selects and shows. The 8250 has no
       // separate layout/render frame, so any data the card needs must already be on the tag (the month reads
-      // its RTC, the weather card its LINK/1 cache). Only a card whose *content* must be written here is
-      // refused; the others are allowed to switch.
+      // its RTC, the weather card its LINK/1 cache). 0.9.33 adds one dynamic-text path: the title/body are
+      // measured from the same shared 64 KiB pack the quote card uses, then 0x31 sets the target and 0x32 shows.
+      if (dynamicCountdown) {
+        const f = countdownFields();
+        await pushDynamicCountdown(p, f);
+        return;
+      }
       if (countdown || quotes) {
         throw new Error('这台设备的 CAPS 只给了选卡命令（ops.card=' + p.opLayout + '），' +
           '没有倒计时/一言的写入命令；这张卡需要先在固件里补上 ops 再推。');
@@ -1107,7 +1201,7 @@
        * 这中间再发一条 0x32 会拿到状态 5（busy）—— 以前这里把 5 直接当失败抛给用户，
        * 用户看到的就是「天气被价签拒绝（状态 5）」。showCard8250() 等上一帧、把 5 等掉、
        * 再等本帧画完，并按 0x0E 的真实结果说话。 */
-      const verdict = await showCard8250(p.id, p.name, p.opLayout, p.opRead);
+      const verdict = await showCard8250(p.id, p.name, p.opLayout, p.opRead, p.week ? [week] : []);
       const extra = notes.join('；');
       status(cardShowMessage(p.name, verdict, extra, p.weather),
         verdict && verdict.result === 3 ? 'bad' : verdict && verdict.result === 5 ? 'warn' : 'good');

@@ -236,6 +236,7 @@
   //   0x22 <sha:32> <sig:64> [key id]                              -> A2 <status:1> <len:4> <verified:1>
   //   0x23                                                         -> A3 <status:1> <state:1> <received:4> ...
   //   0x24                                                         -> A4 <status:1>
+  //   0x29 <echo:2>                                                 -> A9 <status:1> <state:1> <accepted:4> <drained:4> <last:1> <echo:2>
   //   0x2E                                                         -> AE <status:1> ?? <features:1>
   //
   // kind 0 is the firmware slot (the only kind a package push uses). DATA is *offset addressed*: the tag
@@ -245,9 +246,10 @@
   // <seq>) is rejected because the frame must carry a kind and a meta length, and the Blob v1 service is
   // gone from the tag entirely. That is why this module grew a sender.
   const OBJ = {
-    BEGIN: 0x20, DATA: 0x21, END: 0x22, STATUS: 0x23, ABORT: 0x24, HELLO: 0x2e,
+    BEGIN: 0x20, DATA: 0x21, END: 0x22, STATUS: 0x23, ABORT: 0x24, FLUSH: 0x29, HELLO: 0x2e,
     KIND_SLOT: 0,
   };
+  const OBJ_FEAT_FLUSH = 0x10;     // HELLO feature byte: 0x29 accepted/drained probe
   // Wire statuses (shared by both tags; 15 is the 8250 R's anti-downgrade answer).
   const OBJ_STATUS = {
     0: 'OK',
@@ -280,6 +282,10 @@
   const OBJ_SEGWAIT = 1500;
   const OBJ_WIN = 4;
   const OBJ_GAP = 3;
+  /* A block that made no forward progress is retried this many times. The 8250's BLE ring can drop one
+   * 1 KiB leg and recover on the very next request (measured 2026-12-18); the old loop threw on the
+   * first 502 even though the tag's 0x23 frontier was still advancing. */
+  const OBJ_BLOCK_RETRIES = 3;
   /* How long to wait for the A0 to 0x20. The 8359 slot's BEGIN answers in well under a second; the
    * 8250's `img_cmd_begin()` erases 12 U5 sectors *before* it answers, which is why objpush.py's
    * 8250 profile uses begin_wait 30 s. A timeout is NOT a reason to resend 0x20 - the session is
@@ -365,6 +371,81 @@
     return new Uint8Array([OBJ.ABORT]);
   }
 
+  let flushSeq = 0;
+  function objFlush(seq) {
+    return new Uint8Array([OBJ.FLUSH, seq & 255, (seq >>> 8) & 255]);
+  }
+
+  /* Feature-gate the durable probe. The page already asks HELLO in some paths; this helper is for the
+   * card/font paths that have not. An old or silent image returns false and keeps the legacy flow. */
+  async function objFlushSupported(ble) {
+    if (!ble || typeof ble.command !== 'function') return false;
+    try {
+      const hello = await ble.command(new Uint8Array([OBJ.HELLO]),
+        (p) => p[0] === 0xae && p.length >= 2, 4000, 'HELLO');
+      return hello.length >= 6 && (hello[5] & OBJ_FEAT_FLUSH) !== 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* Read-only 0x29. The echo is in the matcher, not just checked afterwards: on 8250 the answer lives in
+   * the mirrored 0xA002 attribute, and a predicate on opcode alone can satisfy itself with the previous
+   * same-opcode answer before this request has reached the tag. */
+  async function objFlushState(ble) {
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const seq = (++flushSeq) & 0xffff;
+      let r;
+      try {
+        r = await ble.command(objFlush(seq),
+          (p) => p[0] === 0xa9 && p.length >= 14 &&
+            (p[12] | (p[13] << 8)) === seq, 5000, '读取落盘进度（0x29）');
+      } catch (e) {
+        lastError = e;
+        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 40));
+        continue;
+      }
+      if (r[1] !== 0) {
+        throw new Error('价签拒绝进度查询（0x29）：' + (OBJ_STATUS[r[1]] || ('状态 0x' + r[1].toString(16))));
+      }
+      return {
+        status: r[1], state: r[2],
+        accepted: (r[3] | (r[4] << 8) | (r[5] << 16) | (r[6] << 24)) >>> 0,
+        drained: (r[7] | (r[8] << 8) | (r[9] << 16) | (r[10] << 24)) >>> 0,
+        lastError: r[11], echo: seq,
+      };
+    }
+    throw lastError || new Error('0x29 进度查询没有匹配的回显');
+  }
+
+  /* Stop at this batch boundary until the sink has consumed the accepted full pages. The final partial
+   * page is deliberately left to 0x22; the asset sink keeps its first 512 B header in RAM until commit,
+   * so drained is not a flash offset and must never become a resume checkpoint. */
+  async function waitDrained(ble, acceptedTarget, timeoutMs = 8000, first = null) {
+    const target = acceptedTarget - (acceptedTarget % 256);
+    const deadline = Date.now() + timeoutMs;
+    let f = first;
+    for (;;) {
+      if (!f) f = await objFlushState(ble);
+      if (f.state !== 1) {
+        throw new Error('价签对象状态已变为 ' + (OBJ_STATE[f.state] || ('state ' + f.state)) +
+          '，等待落盘时中断');
+      }
+      if (f.accepted < acceptedTarget) {
+        throw new Error('价签只确认到 ' + f.accepted.toLocaleString() + ' B，本地已发到 ' +
+          acceptedTarget.toLocaleString() + ' B：拒绝盲目重发');
+      }
+      if (f.drained >= target) return f;
+      if (Date.now() >= deadline) {
+        throw new Error('等待落盘超时：accepted=' + f.accepted.toLocaleString() +
+          ' drained=' + f.drained.toLocaleString() + ' target=' + target.toLocaleString());
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      f = null;
+    }
+  }
+
   /* Push one object over the unified object transport.
    *
    * `ble` is the page's transport (Web Bluetooth or the gateway's HTTP relay); it has to provide
@@ -379,20 +460,39 @@
    *   kind         object kind (0 firmware slot, 1/2 plane, 3 asset/font pack). Default 0.
    *   meta         0..12 byte META for kinds 1/2/3 (frame id / object id). Default none.
    *   blockMode    false forces the per-frame path even when the transport offers the block endpoint.
+   *   legacyBlock  use the separate installer path for 8250 R.
+   *   blockSize    legacy block body size; default OBJ_BLOCK (4096).
+   *   seg          legacy bytes per acknowledged leg; default OBJ_SEG (2048).
    *   endWithKeyId false sends the 8250 R's 97-byte 0x22 (no key id).
    *   endPayload   false sends a bare 0x22 (no sha/sig/key id) - the app kinds 1/2/3, whose sink
    *                verifies the body itself.
+   *   durable      true enables 0x29 stop-and-wait for kind 3/4; the caller must have checked
+   *                OBJ_FEAT_FLUSH. Default false keeps older hosts and old tags on the old path.
    *
    * Returns { ok, resumeFrom, verified, frames, blocks }. Throws with a readable message for every
    * refusal; a refusal means the tag did not start (or aborted) a session, so nothing was installed.
    */
   async function objPush(ble, pkg, hooks = {}) {
+    const target = ble.selectedDevice?.()?.addr;
+    try {
+      return await objPushOnce(ble, pkg, hooks);
+    } catch (error) {
+      if ((hooks.kind !== 3 && hooks.kind !== 4) || !error.retryBeforeCommit ||
+          !target || typeof ble.reconnectObject !== 'function') throw error;
+      if (!await ble.reconnectObject(target).catch(() => false)) throw error;
+      if (hooks.log) hooks.log('链路已重连，读取新会话的 A0 偏移后重试');
+      return objPushOnce(ble, pkg, hooks);
+    }
+  }
+
+  async function objPushOnce(ble, pkg, hooks) {
     const log = hooks.log || function () {};
     const stage = hooks.stage || function () {};
     const progress = hooks.progress || function () {};
     const body = pkg.body;
     const kind = hooks.kind === undefined ? OBJ.KIND_SLOT : hooks.kind;
     const meta = hooks.meta || null;
+    const durable = hooks.durable === true;
     // Only the firmware slot's END carries sha+sig+key id, and only that frame is over 100 B; an
     // app-kind session ends with a bare 0x22 and works on any MTU.
     const endApp = hooks.endPayload === false;
@@ -401,14 +501,18 @@
       throw new Error('当前 ATT MTU 为 ' + mtu + '，0x22 的 97 B 帧需要至少 ' + OBJ_MIN_MTU +
         '，请换设备或靠近价签');
     }
-    const chunk = Math.max(16, Math.min(220, mtu - 5));
+    const chunk = Math.min(220, mtu - 8);
     // The endpoint only exists on a gateway; a direct-Bluetooth transport has none.
     let block = typeof ble.objPushBlock === 'function' && hooks.blockMode !== false
       ? ble.objPushBlock.bind(ble) : null;
+    const windowed = block && !hooks.legacyBlock;
     // "adapting down for small objects": never ask for a block bigger than the object, and never
     // below the endpoint's floor.
-    const blockSize = Math.max(OBJ_BLOCK_MIN, Math.min(OBJ_BLOCK, body.length));
+    const wantBlock = Number.isFinite(Number(hooks.blockSize)) && Number(hooks.blockSize) > 0
+      ? Number(hooks.blockSize) : OBJ_BLOCK;
+    const blockSize = Math.max(OBJ_BLOCK_MIN, Math.min(wantBlock, body.length));
     let blocks = 0;
+    let stalled = 0;
 
     stage('检查');
     const beginTimeout = hooks.beginTimeoutMs || OBJ_BEGIN_MS;
@@ -499,14 +603,50 @@
       /(^|\D)404(\D|$)/.test(String((e && e.message) || e))));
 
     let nextSync = off + OBJ_SYNC_BYTES;
+    let nextFlush = off + 1024;
+    let ending = false;
+    let sawA2 = false;
+    const readStatus = async () => {
+      const st = await ble.command(objStatus(), (p) => p[0] === 0xa3 && p.length >= 11, 4000,
+        '核对收尾状态（0x23）');
+      return {
+        status: st[1], state: st[2],
+        received: (st[3] | (st[4] << 8) | (st[5] << 16) | (st[6] << 24)) >>> 0,
+        lastError: st[9], verified: st[10],
+      };
+    };
     try {
+      while (windowed && off < body.length) {
+        const end = Math.min(off + 8192, body.length);
+        const bytes = body.subarray(off, end);
+        for (let attempt = 0; ; attempt++) {
+          let answer;
+          try {
+            answer = await block(off, bytes, { crc: pkg.crc >>> 0 });
+          } catch (error) {
+            if (!(error instanceof TypeError) || attempt === OBJ_BLOCK_RETRIES) throw error;
+            continue;
+          }
+          if (answer.ok && answer.tag === end &&
+              (end < body.length || answer.drained >= Math.floor(end / 256) * 256)) break;
+          if (!answer.retry || attempt === OBJ_BLOCK_RETRIES) {
+            throw new Error('对象块偏移 ' + off + '：' + (answer.error || '网关未确认完整数据'));
+          }
+        }
+        blocks++;
+        off = end;
+        progress(off, body.length);
+      }
       while (off < body.length) {
         if (block) {
           const size = Math.min(blockSize, body.length - off);
           let answer = null;
           try {
             answer = await block(off, body.subarray(off, off + size), {
-              seg: Math.min(OBJ_SEG, size), segwait: OBJ_SEGWAIT, win: OBJ_WIN, gap: OBJ_GAP,
+              legacy: true,
+              seg: Math.min(Number.isFinite(Number(hooks.seg)) && Number(hooks.seg) >= OBJ_BLOCK_MIN
+                ? Number(hooks.seg) : OBJ_SEG, size),
+              segwait: OBJ_SEGWAIT, win: OBJ_WIN, gap: OBJ_GAP,
             });
           } catch (e) {
             if (is404(e)) {
@@ -520,26 +660,54 @@
           blocks++;
           const tag = answer && Number.isFinite(Number(answer.tag)) ? Number(answer.tag) >>> 0 : 0;
           let received = tag > off ? tag : 0;
-          // §7: reconcile with 0x23 after every block, the way tools/objpush.py does. The endpoint's
-          // `tag` is the gateway's own reconciliation; asking the tag again is what catches a block
-          // whose answer was optimistic, and it costs one round trip per 4 KiB.
-          try {
-            const got = await askTag();
-            if (!received || got < received) received = got;
-          } catch (e) {
-            const fatal = /停止接收|state/.test(String((e && e.message) || e));
-            if (fatal) throw e;
-            log('进度查询失败，继续发送：' + ((e && e.message) || e));
+          let lastFlush = null;
+          // §7: reconcile after every block. In durable mode 0x29 replaces the old 0x23 read: it returns
+          // the same accepted frontier plus the sink-consumed frontier, so the next block is not sent until
+          // the tag has actually consumed this one. On 8250 the first 512 B stay in RAM as the pack header;
+          // `drained` is sink progress, not a flash offset, and is never used as a resume checkpoint.
+          if (durable) {
+            lastFlush = await objFlushState(ble);
+            if (lastFlush.state !== 1) {
+              throw new Error('价签已停止接收（' + (OBJ_STATE[lastFlush.state] || ('state ' + lastFlush.state)) +
+                '，last 0x' + lastFlush.lastError.toString(16) + '）');
+            }
+            received = lastFlush.accepted;
+          } else {
+            try {
+              const got = await askTag();
+              if (!received || got < received) received = got;
+            } catch (e) {
+              const fatal = /停止接收|state/.test(String((e && e.message) || e));
+              if (fatal) throw e;
+              log('进度查询失败，继续发送：' + ((e && e.message) || e));
+            }
           }
           if (!received || received <= off) {
-            // No forward progress: one more 0x23 before giving up, exactly like the CLI's fallback.
-            received = await askTag();
+            // No forward progress: one more frontier read before giving up, exactly like the CLI's fallback.
+            if (durable) {
+              lastFlush = await objFlushState(ble);
+              if (lastFlush.state !== 1) {
+                throw new Error('价签已停止接收（' + (OBJ_STATE[lastFlush.state] || ('state ' + lastFlush.state)) +
+                  '，last 0x' + lastFlush.lastError.toString(16) + '）');
+              }
+              received = lastFlush.accepted;
+            } else {
+              received = await askTag();
+            }
             if (received <= off) {
+              if (stalled < OBJ_BLOCK_RETRIES) {
+                stalled++;
+                log('这一块没有进展（价签停在 ' + received.toLocaleString() + ' B），重试 ' +
+                  stalled + '/' + OBJ_BLOCK_RETRIES + '…');
+                continue;
+              }
               throw new Error('这一块没有任何进展（价签停在 ' + received.toLocaleString() + ' B）');
             }
           }
+          stalled = 0;
           off = Math.min(received, body.length);
           progress(off, body.length);
+          if (durable && off < body.length) await waitDrained(ble, off, 8000, lastFlush);
           nextSync = off + OBJ_SYNC_BYTES;
           continue;
         }
@@ -547,6 +715,24 @@
         await ble.writeWithResponse(objData(off, body, off, count));
         off += count;
         progress(off, body.length);
+        // Direct-Bluetooth durable writes use the same 1 KiB batch boundary as the gateway block path.
+        // 0x29 is the only authority here: the tag may have accepted fewer frames than the ATT writes
+        // suggest. Leave the final partial batch to 0x22, which drains synchronously.
+        if (durable && off >= nextFlush && off < body.length) {
+          const f = await objFlushState(ble);
+          if (f.state !== 1) {
+            throw new Error('价签已停止接收（' + (OBJ_STATE[f.state] || ('state ' + f.state)) + '，last 0x' +
+              f.lastError.toString(16) + '）');
+          }
+          if (f.accepted < off) {
+            log('价签只确认到 ' + f.accepted.toLocaleString() + ' B，从那里重发（少 ' +
+              (off - f.accepted).toLocaleString() + ' B）');
+            off = Math.min(f.accepted, body.length);
+            progress(off, body.length);
+          }
+          await waitDrained(ble, off, 8000, f);
+          nextFlush = off + 1024;
+        }
         if (off >= nextSync && off < body.length) {
           nextSync = off + OBJ_SYNC_BYTES;
           let st = null;
@@ -567,27 +753,59 @@
               log('价签只确认到 ' + received.toLocaleString() + ' B，从那里重发（少 ' +
                 (off - received).toLocaleString() + ' B）');
               off = received;
+              nextFlush = Math.min(nextFlush, off + 1024);
+              nextSync = Math.min(nextSync, off + OBJ_SYNC_BYTES);
             }
           }
         }
       }
 
       stage('校验/暂存');
+      ending = true;
       const a2 = await ble.command(endApp ? objEndApp()
         : objEnd(pkg.sha, pkg.sig, pkg.keyId, hooks.endWithKeyId !== false),
       (p) => p[0] === 0xa2 && p.length >= 2, 180000, endApp ? '对象收尾（0x22）' : '固件校验（0x22）');
       if (a2[1] !== 0) {
+        // The tag answered and explicitly refused the commit; only this case is safe to abort.
+        sawA2 = true;
+        ending = false;
         throw new Error('价签验签/安装失败：' + (OBJ_STATUS[a2[1]] || ('状态 0x' + a2[1].toString(16))));
       }
+      if (windowed) {
+        const length = (a2[2] | (a2[3] << 8) | (a2[4] << 16) | (a2[5] << 24)) >>> 0;
+        if (a2.length < 7 || length !== body.length || a2[6] !== 1) {
+          throw new Error('A2 未确认对象长度和校验结果');
+        }
+      }
+      sawA2 = true;
       progress(body.length, body.length);
       return { ok: true, resumeFrom, verified: a2.length >= 7 ? a2[6] : 1, blocks };
     } catch (error) {
+      // 0x22 already reached the tag. A missing A2 is not proof of failure: the commit may have
+      // completed, and re-opening the session would erase it. Ask the tag's own status, and never send
+      // 0x24 in this window - only A2 (or 0x23 DONE/verified) is authoritative here.
+      if (ending && !sawA2) {
+        try {
+          const st = await readStatus();
+          if (st.status === 0 && st.state === 3 && st.verified === 1 && st.received === body.length) {
+            progress(body.length, body.length);
+            log('A2 没有收到，但 0x23 确认 DONE/verified；按已提交处理');
+            return { ok: true, resumeFrom, verified: 1, blocks, a2Recovered: true };
+          }
+        } catch (ignored) {
+          log('A2 丢失后 0x23 也没有应答：状态未知，不发送 0x24，也不再重开对象');
+        }
+        const unknown = new Error('对象提交状态未知：' + (error.message || error));
+        unknown.commitUnknown = true;
+        throw unknown;
+      }
       try {
         await ble.command(objAbort(), (p) => p[0] === 0xa4 && p.length >= 2, 4000, '放弃对象会话（0x24）');
         log('已发送 0x24 放弃本次会话');
       } catch (ignored) {
         log('放弃会话的 0x24 没有应答；价签会在超时/断链时自己收尾');
       }
+      if (windowed && !sawA2) error.retryBeforeCommit = true;
       throw error;
     }
   }
@@ -596,7 +814,9 @@
     HEADER, MANIFEST, META_LEN, VERSIONS, PRODUCTS, MIN_IMAGE, MAX_IMAGE,
     KEYS, describeVersion, parsePackage, verifyPackage, crc32, hex, hexToBytes, bytesEqual,
     OBJ, OBJ_STATUS, OBJ_STATE, OBJ_BLOCK, OBJ_SEG, OBJ_SYNC_BYTES,
+    OBJ_FEAT_FLUSH,
     OBJ_BEGIN_MS, OBJ_BEGIN_MS_8250,
     objBegin, objData, objEnd, objEndApp, objStatus, objAbort, objId, objPush,
+    objFlush, objFlushSupported, objFlushState, waitDrained,
   };
 });

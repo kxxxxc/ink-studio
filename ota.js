@@ -407,6 +407,7 @@
     const startedAt = performance.now();
     const result = await core.objPush(ble, pkg, {
       endWithKeyId: objEndWithKeyId,
+      legacyBlock: objEndWithKeyId === false,
       log: (line) => log(line),
       stage: (name) => {
         status(name === '检查' ? '检查：建立对象会话（0x20 kind 0）…'

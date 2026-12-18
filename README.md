@@ -92,7 +92,7 @@ TLSR8359 价签固件 **0.6.2** 支持无配对、无密钥的 BLE 图传、卡�
 在「模式卡片」页签选择月历、日历 + 天气、五天天气、倒计时或每日一言。TLSR8359 0.6.2 的 800 × 480 黑白红价签可以直接使用这五种版式。页面与传图、OTA 共用右上角的价签选择和按需 BLE 会话，无需网关或密钥。配置保存在当前浏览器内。
 
 - 月历可选择周日或周一开始，并从 [holiday-cn](https://github.com/NateScarlet/holiday-cn) 同步中国大陆调休。天气卡片支持搜索城市或填写坐标，在浏览器里从 [Open-Meteo](https://open-meteo.com/) 获取数据。天气随推送更新。七天完整天气帧需要 ATT MTU 至少 146。网关版（prism-ble 五页签）默认沿用「高级设置」里的城市/坐标，卡片页改动会同步回网关；独立版仍只用浏览器本地配置。
-- 倒计时填写标题、日期和可选正文。每日一言可手动填 1–255 条（整包 ≤ 16 KB），或取示例及 [一言](https://hitokoto.cn/) 数据。价签按同步时的本机日期计算倒计时，按日切换缓存的一言。可以读取当前卡片状态和手动切换到下一条。
+- 倒计时填写标题、日期和可选正文。每日一言可手动填 1–255 条（整包 ≤ 16 KB），或取示例及 [一言](https://hitokoto.cn/) 数据。价签按同步时的本机日期计算倒计时；一言包记录推送当天，首次从第 1 条开始、之后按日顺序轮播。可以读取当前卡片状态和手动切换到下一条。
 - 卡片由价签绘制，整刷约 25 秒，蓝牙可能断开。页面在请求刷新前核对价签回执及卡片状态，一言还会校验 Flash 回读。刷新受理回执表示价签已接收请求。屏上结果可直接查看，之后点「读价签状态」会临时连接并读取上次整刷的准备/波形耗时。0.6.x 会缓存已绘制卡片的指纹，传图后重推相同卡片有可能跳过刷屏。
 
 ### 卡片数据帧
@@ -216,7 +216,26 @@ Gitee 只作为源码仓库。GitHub Actions 工作流 `.github/workflows/ink-st
 
 ### 固定文案一言（8250）
 
-8250 的 CAPS 在 `assetCards` 里声明 `family:"quote-asset"`，和 8359 的随机一言 `family:"quote"` 区分开，页面按 family 分流、不按机型猜。选到这张卡时页面只显示固定文案输入：统计去重码点 → 用字体页选中的字体经 canvas 栅格化成 24/16 px 字模 → 把基础 RPK1（月历字模、天气图标）连同字模和文案重打成完整包 → `objPush(kind 3)` 一次推送。这一步**不刷屏、不发 0x32**：这一版 8250 还没有一言渲染器，只把资产落到 flash。资产包体积实时显示，超过 CAPS 的 `limits.asset` 会拒绝推送。
+8250 的 CAPS 用 `family:"quote-asset"` 和 8359 的随机一言 `family:"quote"` 区分，页面按 family 分流、不按机型猜。
+选到固定一言时，页面统计用字 → 用字体页选中的字体经 canvas 栅格化成 24/16 px 字模（2.13 是 19/14 px）→ 打一个
+只含 id 10/11/12/13 的 RPK1（`CARD=quote`）→ `objPush(kind 4)` 到 `0x66000` 的 64 KiB 动态文字区 → 再用 `0x32`
+选卡。`limits.quote=0` 的老固件才退回 kind 3 / `QUOTEPACK_BASE_B64` 的整包路径；真实 8250 0.9.0+ 走 kind 4。
+倒计时在 0.9.33 起共用同一区/同一 kind，但包内只有 14/21/15/17/13，互斥地替换一言包（见 `docs/DEVICE_CAPS_PLAN.md` §3.4）。
+
+网关 2.1.44 起 8250 的倒计时/一言对象推送传 `blockSize:1024, seg:1024`，块无进展时按 0x23 确认后最多重试
+3 次。此前页面沿用 8359 的 4 KiB 块/2 KiB 腿，31,085 B 的 50 条一言包在 16–20 KiB 附近出现单腿 502；
+同一包 1 KiB/1 KiB 仅重试一次即完成。固件 0.9.47 起 8250 已能用 4 KiB/2 KiB（等 BRx 事件结束后每事件
+最多 4 页；A7 实测 31,085 B、7.8 KB/s、0 重试、`0x22 verified`，4 页批 `max_ticks` 8.89 ms），页面尚未按
+固件版本切换、仍保持 1 KiB/1 KiB；0.9.45/0.9.46 不应改用 4 KiB。详见 `docs/8250_OBJECT_PUSH.md` §4.1。另外，4.2 的出处行使用 id 11（16 px），把「同时生成 16 px 小字字模」
+关掉会得到一个只有 id 10/12/13 的包，正文仍可见但出处不显示；要出处就勾回该框重推（包会变大，仍远低于
+64 KiB）。回归用例在 `test-ota-obj.js`。
+
+网关 2.1.45 起（固件 0.9.48，HELLO feature `0x10`）页面的 8250/8359 kind 3/4 资产推送改用 `0x29` 停等：
+每块等到 `drained` 追上已接收的整页目标才发下一块，不再每块只查 0x23。`drained` 是 sink 接手进度，不是
+flash 偏移（8250 的 512 B 包头直到 0x22 才发布），**不能**拿它当续传点。A2 丢失时页面先查 0x23 的
+DONE/verified；只有明确失败才发 0x24，提交后的未知状态不重开对象。`test-ota-obj.js` 新增 0x29 停等、
+A2 丢失、直连蓝牙和错误 echo 被忽略四条用例。1 KiB 块仍是当前页面默认；停等会显著牺牲吞吐（A7 实测 31,085 B 约 55 s），
+更大块的停等留待后续基准。
 
 基础 RPK1 以 base64 内嵌在 `quotepack-base.js`（离线版和网关版共用）。重新构建 `build/res-8250.rpk` 后必须跑 `py tools/bwr-studio/make_quotepack_base.py` 同步，否则页面会拿旧字模重打包。单元测试：`node tools/bwr-studio/test-quotepack.js`。
 
@@ -230,14 +249,16 @@ Gitee 只作为源码仓库。GitHub Actions 工作流 `.github/workflows/ink-st
 node tools/bwr-studio/test-core.js       # 图像算法
 node tools/bwr-studio/test-fonts.js      # FNT1 编解码、GB2312 字表、四档预设、0x47 帧、U5 地址防漂移
 node tools/bwr-studio/test-fonts-browser.js   # 真跑一遍浏览器：页签形状 + 预览 + 生成 → 回传字节 → 再校验
-node tools/bwr-studio/test-quotepack.js  # 8250 固定文案一言：RPK1 重打包 + 文案行解析 + CAPS assetCards 解析
+node tools/bwr-studio/test-quotepack.js  # 8250 动态文字：一言 + 倒计时 RPK1 重打包、文案行解析、CAPS assetCards 解析
 node tools/bwr-studio/test-caps.js       # CAPS 取数策略：先用旧副本、后台刷新、负缓存、无 localStorage
 node tools/bwr-studio/test-quote-push.js # 真跑一遍浏览器：2.13 选「一言（固定）」→ 填示例 → 点推送，验打出的 RPK1
+node tools/bwr-studio/test-countdown-push.js # 真跑一遍浏览器：4.2 0.9.33 倒计时 → 生成 14/21 字模 → kind 4 → 0x31/0x32
 ```
 
-`test-quote-push.js` 读的是网关页的拼包产物，先跑
-`py -3 prism-ble/main/web/build_studio.py tools/bwr-studio prism-ble/main/web .tmp/studio-bundle`；它把
-`objPush` 换掉，只验到「页面打出来的字节」为止（不碰硬件、不用真机）。
+`test-quote-push.js` / `test-countdown-push.js` 读的是网关页的拼包产物，先跑
+`py -3 prism-ble/main/web/build_studio.py tools/bwr-studio prism-ble/main/web .tmp/studio-bundle`；它们把
+`objPush` 换掉，只验到「页面打出来的字节」为止（不碰硬件、不用真机）。countdown 测试额外用桩回答
+0x30/0x31/0x32/0x33/0x0E，确认动态路径也走完了写入和选卡，并把 `.tmp/countdown-test.rpk` 留给台架。
 
 `test-fonts.js` 20 项、`test-core.js` 21 项。`test-fonts-browser.js` 找不到 Chrome 就打印 SKIP，
 可以用 `INK_CHROME=<chrome.exe>` 指定路径；它在 headless Chrome 里检查「只有四档预设、没有 16/24
