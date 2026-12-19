@@ -18,6 +18,7 @@
   const $ = (id) => document.getElementById(id);
   const core = window.OTA_CORE;
   const ble = window.INK_BLE;
+  const jobs = window.OTA_GATEWAY_JOB;
   const ERRORS = {
     0x20: '状态错误（没有未完成的传输，或当前状态不允许）',
     0x21: '参数不合理',
@@ -91,6 +92,7 @@
   }
 
   function capacityNow() {
+    if (pkg?.rfw) return 0x30000;
     // 选中固件包时还没连过价签，protocol 是 null —— 那是"不知道"，不是"只支持旧协议"。
     // 2.1.6 删掉 blob 之后这里把 null 也当 legacy，于是 180 KiB 的镜像（8359 业务 164,840 B）
     // 在选包那一刻就被判"超过 131,072 B"而拒绝，而上传前才做的 0x2E 探测永远没机会跑。
@@ -104,7 +106,7 @@
   /* limits.slot === 0：这张镜像不能收固件。§3.3 明说 0 = 不支持，§6 要求页签直接说
    * "要经救援镜像升级"并隐藏上传 —— 不再有"未知协议就当 128 KiB"那种死锁。 */
   function slotUnsupported() {
-    return !!capsHandle && Number(capsHandle.limits.slot) === 0;
+    return !pkg?.rfw && !!capsHandle && Number(capsHandle.limits.slot) === 0;
   }
 
 
@@ -128,7 +130,7 @@
   }
 
   function legacyOverflow() {
-    return !!pkg && protocol === 'legacy' && pkg.len > LEGACY_MAX;
+    return !!pkg && !pkg.rfw && protocol === 'legacy' && pkg.len > LEGACY_MAX;
   }
 
   function slotOverflow() {
@@ -152,6 +154,7 @@
     $('otaSelftest').disabled = !hasDevice || blocked;
     $('otaAbort').disabled = !hasDevice || blocked;
     $('otaVerify').disabled = !pkg || uploading || verifying;
+    $('otaFile').disabled = uploading || verifying;
     $('otaUpload').disabled = !hasDevice || !pkg?.verified || blocked || acceptable() === false ||
       legacyOverflow() || slotOverflow() || noSlot;
     // §6：limits.slot == 0 就没有“上传”这个动作可做，按钮不该在那儿引诱人点。
@@ -163,14 +166,16 @@
     // 能不能连价签由传输层回答（直连版看 HTTPS + Web Bluetooth，网关版恒可用），
     // 这里只负责把原因显示出来。
     const blockedBy = ble.unavailableReason ? ble.unavailableReason() : null;
-    const hint = noSlot
+    const hint = pkg?.rfw && hasDevice
+      ? '8250 由网关进入救援镜像、传输并确认重启。提交后可关页，回来可查升级结果。'
+      : noSlot
       ? '这台设备的 CAPS 报告 limits.slot = 0：它不收固件，必须先经它的救援镜像（R）升级，这个页面不上传。'
       : blockedBy
         ? blockedBy
         : !hasDevice
           ? '先在右上角选价签；读状态和下发时临时连接、结束断开。'
           : !pkg
-            ? '选择 .eslfw 固件包，页面先在本地验签。'
+            ? (jobs ? '选择 8250 的 .rfw 或 8359 的 .eslfw 固件包。' : '选择 .eslfw 固件包。')
             : pkg.verified
               ? (legacyOverflow()
                 ? '这个包 ' + pkg.len.toLocaleString() + ' B，旧协议（0x20 帧）最多 128 KiB；换 180 KiB 契约标签走 blob 通道。'
@@ -224,7 +229,7 @@
     }
     const v = pkg.verification;
     const checks = v
-      ? (v.crcOk ? '✓' : '✗') + ' CRC32 · ' + (v.shaOk ? '✓' : '✗') + ' SHA-256 · ' +
+      ? (v.crcOk ? '✓' : '✗') + ' CRC32 · ' + (v.shaOk == null ? '待价签回读' : v.shaOk ? '✓' : '✗') + ' SHA-256 · ' +
         (v.sigOk ? '✓' : '✗') + ' ECDSA'
       : '待校验';
     $('otaPkg').innerHTML =
@@ -303,7 +308,8 @@
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
       // 先按 180 KiB 宽上限解析（还不知道标签槽容量），再用已知容量复核。
-      pkg = core.parsePackage(buf, { max: core.MAX_IMAGE });
+      pkg = jobs && core.hex(buf.subarray(0, 4)) === '52465731'
+        ? jobs.parse(buf) : core.parsePackage(buf, { max: core.MAX_IMAGE });
       pkg.fileName = file.name;
       pkg.verification = null;
       pkg.verified = false;
@@ -331,11 +337,12 @@
     sync();
     try {
       const result = await verifyPackage(pkg);
+      if (pkg.rfw) pkg.keyId = result.keyId;
       pkg.verification = result;
       pkg.verified = result.ok;
       renderPkg();
       if (!result.ok) {
-        const failed = [!result.crcOk && 'CRC32', !result.shaOk && 'SHA-256', !result.sigOk && 'ECDSA']
+        const failed = [!result.crcOk && 'CRC32', result.shaOk === false && 'SHA-256', !result.sigOk && 'ECDSA']
           .filter(Boolean).join('、');
         throw new Error('校验失败：' + failed);
       }
@@ -550,11 +557,61 @@
     status(message, 'bad');
     log('错误：' + message);
   }));
-  $('otaRead').addEventListener('click', withTag(readStatus));
+  const STAGE_TEXT = {
+    queued: '等待网关', connect: '正在连接价签', wait_rescue: '等待救援镜像广播',
+    begin: '准备写入槽位', transfer: '正在接收镜像', verify: '价签正在回读并验签',
+    wait_boot: '等待重启并确认镜像', done: '已确认业务固件启动', failed: '升级失败',
+  };
+
+  function showJob(job) {
+    $('otaProgress').max = job.len;
+    $('otaProgress').value = job.offset;
+    $('otaProgress').hidden = false;
+    const extra = job.stage === 'transfer' ? `（${job.offset} / ${job.len} B）` : '';
+    const resume = job.stage === 'transfer' && !uploading ? '。选择同一固件包可继续上传。' : '';
+    status(`任务 ${job.id} · seq ${job.seq} · ${STAGE_TEXT[job.stage] || job.stage}${extra}${resume}` +
+      (job.error ? ' · ' + job.error : ''), job.stage === 'failed' ? 'bad' : job.stage === 'done' ? 'good' : '');
+  }
+
+  async function refreshJob() {
+    const addr = link?.tagKey;
+    if (!jobs || !addr || uploading || verifying || (pkg && !pkg.rfw)) return false;
+    const job = await jobs.latest(addr);
+    if (!job || link?.tagKey !== addr || uploading || verifying) return false;
+    showJob(job);
+    return true;
+  }
+
+  const readTagStatus = withTag(readStatus);
+  $('otaRead').addEventListener('click', guard(async () => {
+    if (!await refreshJob() && !pkg?.rfw) await readTagStatus();
+  }));
   $('otaSelftest').addEventListener('click', withTag(selfTest));
   $('otaAbort').addEventListener('click', withTag(abortTransfer));
   $('otaVerify').addEventListener('click', guard(verifyPkg));
-  $('otaUpload').addEventListener('click', withTag(upload));
+  const uploadTag = withTag(upload);
+  const uploadJob = guard(async () => {
+    const target = ble.selectedDevice();
+    if (!pkg?.verified || !target) return;
+    uploading = true;
+    ble.setBusy(true);
+    try {
+      const result = await jobs.upload(pkg, target, showJob);
+      log(`任务 ${result.id} · 已确认启动 · ${(result.total_ms / 1000).toFixed(1)} 秒`);
+      forgetCaps();
+    } finally {
+      uploading = false;
+      ble.setBusy(false);
+    }
+  });
+  $('otaUpload').addEventListener('click', () => pkg?.rfw ? uploadJob() : uploadTag());
+  if (jobs) {
+    $('otaFile').accept += ',.rfw';
+    setInterval(() => {
+      if (!document.hidden && $('tabOta').getAttribute('aria-selected') === 'true')
+        void refreshJob().catch(() => {});
+    }, 2500);
+  }
   $('otaFile').addEventListener('change', (event) => {
     const file = event.target.files?.[0];
     if (file) void loadFile(file);
@@ -609,6 +666,7 @@
     if (event.detail?.tab === 'ota') {
       renderPkg();
       sync();
+      void refreshJob().catch(() => {});
     }
   });
   /* Slot ceiling and package limits come from CAPS; a background read that changes them must reach
